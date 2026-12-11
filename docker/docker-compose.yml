@@ -4,6 +4,7 @@ services:
       context: ../bot
       dockerfile: ../docker/DOCKERFILE
     platform: linux/amd64
+    stop_grace_period: 40s  # lets a post in progress finish on shutdown
     env_file:
       - ../bot/.env.example
     volumes:

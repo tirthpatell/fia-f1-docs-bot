@@ -23,15 +23,20 @@ type Config struct {
 	ThreadsClientID     string `mapstructure:"THREADS_CLIENT_ID"`
 	ThreadsClientSecret string `mapstructure:"THREADS_CLIENT_SECRET"`
 	ThreadsRedirectURI  string `mapstructure:"THREADS_REDIRECT_URI"`
-	ScrapeInterval      int    `mapstructure:"SCRAPE_INTERVAL"`
-	DocumentsToFetch    int    `mapstructure:"DOCUMENTS_TO_FETCH"`
-	GeminiAPIKey        string `mapstructure:"GEMINI_API_KEY"`
-	GeminiModels        string `mapstructure:"GEMINI_MODELS"`
-	PicsurAPI           string `mapstructure:"PICSUR_API"`
-	PicsurURL           string `mapstructure:"PICSUR_URL"`
-	PicsurUploadURL     string `mapstructure:"PICSUR_UPLOAD_URL"`
-	ShortenerAPIKey     string `mapstructure:"SHORTENER_API_KEY"`
-	ShortenerURL        string `mapstructure:"SHORTENER_URL"`
+	// ScrapeInterval is how often (seconds) the full documents page is read.
+	ScrapeInterval int `mapstructure:"SCRAPE_INTERVAL"`
+	// ScrapeIntervalActive is how often (seconds) the bot checks for new
+	// documents while an event is producing them; the extra checks use the
+	// small per-event endpoint. 0 turns the faster checks off.
+	ScrapeIntervalActive int    `mapstructure:"SCRAPE_INTERVAL_ACTIVE"`
+	DocumentsToFetch     int    `mapstructure:"DOCUMENTS_TO_FETCH"`
+	GeminiAPIKey         string `mapstructure:"GEMINI_API_KEY"`
+	GeminiModels         string `mapstructure:"GEMINI_MODELS"`
+	PicsurAPI            string `mapstructure:"PICSUR_API"`
+	PicsurURL            string `mapstructure:"PICSUR_URL"`
+	PicsurUploadURL      string `mapstructure:"PICSUR_UPLOAD_URL"`
+	ShortenerAPIKey      string `mapstructure:"SHORTENER_API_KEY"`
+	ShortenerURL         string `mapstructure:"SHORTENER_URL"`
 
 	// Logging configuration
 	LogLevel     string `mapstructure:"LOG_LEVEL"`
@@ -52,10 +57,13 @@ func Load() (*Config, error) {
 
 	// Set default values before unmarshalling so they take effect
 	viper.SetDefault("SCRAPE_INTERVAL", 30)
+	// fia.com's robots.txt asks for 10 seconds between requests
+	viper.SetDefault("SCRAPE_INTERVAL_ACTIVE", 10)
 	viper.SetDefault("DOCUMENTS_TO_FETCH", 15)
-	// Comma-separated Gemini models in order of preference; a ":thinking"
-	// suffix enables thinking for that model.
-	viper.SetDefault("GEMINI_MODELS", "gemini-3.1-flash-lite:thinking,gemini-2.5-flash-lite")
+	// Comma-separated Gemini models in order of preference. An optional
+	// suffix sets the thinking level (:minimal, :low, :medium, :high); less
+	// thinking is faster.
+	viper.SetDefault("GEMINI_MODELS", "gemini-3.1-flash-lite:minimal,gemini-2.5-flash-lite")
 	// Optional; needs a default so viper reads it from the environment
 	viper.SetDefault("PICSUR_UPLOAD_URL", "")
 	viper.SetDefault("DB_PORT", "5432")
@@ -107,6 +115,12 @@ func Load() (*Config, error) {
 
 	if cfg.DocumentsToFetch <= 0 {
 		return nil, fmt.Errorf("DOCUMENTS_TO_FETCH must be positive, got %d", cfg.DocumentsToFetch)
+	}
+	if cfg.ScrapeInterval <= 0 {
+		return nil, fmt.Errorf("SCRAPE_INTERVAL must be positive, got %d", cfg.ScrapeInterval)
+	}
+	if cfg.ScrapeIntervalActive < 0 {
+		return nil, fmt.Errorf("SCRAPE_INTERVAL_ACTIVE must not be negative, got %d", cfg.ScrapeIntervalActive)
 	}
 
 	// Validate PostgreSQL configuration
