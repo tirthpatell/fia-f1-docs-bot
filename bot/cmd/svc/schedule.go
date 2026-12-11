@@ -155,11 +155,13 @@ func listDocuments(ctx context.Context, sc documentLister, sched *pollSchedule, 
 
 const (
 	firstRetryDelay = 30 * time.Second
-	maxRetryDelay   = 10 * time.Minute
+	// A failed document is retried only while the listing still shows it, so
+	// the cap stays at the five minutes between checks the bot ran with before.
+	maxRetryDelay = 5 * time.Minute
 )
 
 // retryTracker spaces out attempts on documents whose processing failed:
-// 30 s, 1 min, 2 min ... up to 10 min apart. Safe for concurrent use.
+// 30 s, 1 min, 2 min ... up to 5 min apart. Safe for concurrent use.
 type retryTracker struct {
 	mu      sync.Mutex
 	entries map[string]retryEntry

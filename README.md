@@ -36,7 +36,7 @@ This bot aims to make FIA F1 decision documents more accessible by automatically
 7. **Image Upload**: Images are uploaded to a Picsur instance to get public URLs. For multi-page documents the Threads carousel items are created at the same time (up to 20 at once) and checked until Threads has processed them.
 8. **URL Shortening**: Document URLs are shortened to fit within character limits.
 9. **Posting**: The bot posts to Threads — single image post for 1-page documents, carousel for multi-page (up to 20).
-10. **Retries**: A document that fails is tried again after 30 seconds, then at growing intervals up to 10 minutes.
+10. **Retries**: A document that fails is tried again after 30 seconds, then at growing intervals up to 5 minutes.
 
 Each posted document logs one line with where the time went (`queue_ms`, `download_ms`, `summary_ms`, `media_ms`, `post_ms`, `total_ms`), and each newly found document logs `detect_window_ms`, the longest it can have waited to be noticed.
 

@@ -158,8 +158,8 @@ func TestRetryTracker(t *testing.T) {
 
 	now := t0
 	wantDelays := []time.Duration{
-		30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute,
-		10 * time.Minute, 10 * time.Minute,
+		30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute,
+		5 * time.Minute, 5 * time.Minute,
 	}
 	for i, want := range wantDelays {
 		r.failed("doc", now)

@@ -60,6 +60,29 @@ var log *logger.Logger
 // self-healing pool, so a successful ping is all that is needed to recover.
 // Returns false if the context was cancelled (shutdown requested).
 func waitForDBConnection(ctx context.Context, store storage.StorageInterface) bool {
+	return waitForDB(ctx, store, func(failures int) time.Duration {
+		if failures == 1 {
+			return shortRetryInterval
+		}
+		return longRetryInterval
+	})
+}
+
+// recordDBWait is how long to wait before checking the database again while
+// a posted document waits to be recorded: 1 s, 2 s, 4 s ... up to a minute.
+// The first waits are short so that a brief outage is over within
+// shutdownGrace, where waitForDBConnection would sleep through all of it.
+func recordDBWait(failures int) time.Duration {
+	if failures > 6 { // 1 s << 6 is already past the cap
+		return time.Minute
+	}
+	return time.Second << (failures - 1)
+}
+
+// waitForDB waits until the database is reachable. wait gives the pause
+// before each further check, counting failed checks from 1. Returns false if
+// the context was cancelled first.
+func waitForDB(ctx context.Context, store storage.StorageInterface, wait func(failures int) time.Duration) bool {
 	// Get context-aware logger
 	dbLog := log.WithRequestContext(ctx).WithContext("component", "database")
 
@@ -70,8 +93,8 @@ func waitForDBConnection(ctx context.Context, store storage.StorageInterface) bo
 
 	dbLog.Error("Database connection lost", "error", err)
 
-	interval := shortRetryInterval
-	for {
+	for failures := 1; ; failures++ {
+		interval := wait(failures)
 		dbLog.Info("Waiting before retrying", "interval", interval)
 
 		select {
@@ -82,11 +105,10 @@ func waitForDBConnection(ctx context.Context, store storage.StorageInterface) bo
 
 		if err := store.CheckConnection(ctx); err != nil {
 			dbLog.Error("Database still unreachable", "error", err)
-			interval = longRetryInterval
-		} else {
-			dbLog.Info("Database connection re-established")
-			return true
+			continue
 		}
+		dbLog.Info("Database connection re-established")
+		return true
 	}
 }
 
@@ -788,7 +810,7 @@ func recordProcessed(ctx context.Context, store storage.StorageInterface, doc *s
 	const attempts = 4
 	for attempt := 1; ; attempt++ {
 		// Waits until the database is reachable; false means shutdown
-		if !waitForDBConnection(ctx, store) {
+		if !waitForDB(ctx, store, recordDBWait) {
 			return false
 		}
 		err := store.AddProcessedDocument(ctx, storage.ProcessedDocument{
