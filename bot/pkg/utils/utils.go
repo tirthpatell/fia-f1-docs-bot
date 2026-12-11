@@ -29,11 +29,25 @@ type Client struct {
 	UploadURL string
 }
 
-// NewHTTPClient returns an HTTP client that keeps enough idle connections per
-// host for concurrent requests (the default transport keeps only 2).
+// NewHTTPClient returns an HTTP client with its own connection pool, tuned for
+// a bot that is idle for minutes and then sends a burst of requests:
+//   - enough idle connections per host for concurrent requests (the default
+//     transport keeps only 2);
+//   - connections stay open for 5 minutes instead of 90 seconds, so the
+//     second document of a session does not pay for a new TLS handshake;
+//   - idle HTTP/2 connections are pinged, so one that died silently is
+//     dropped instead of hanging the next request.
+//
+// A zero timeout means no client-side limit; use that when every request
+// carries its own context deadline.
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConnsPerHost = 16
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 5 * time.Minute
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: 30 * time.Second,
+		PingTimeout:     10 * time.Second,
+	}
 	return &http.Client{Timeout: timeout, Transport: transport}
 }
 
@@ -153,12 +167,13 @@ func EncodeURL(input string) string {
 const renderDPI = 300
 
 // renderSlots caps concurrent page renders across all documents at the CPU
-// count; more would only add memory (~35 MB per 300 DPI page).
+// count; more would only add memory (about 110 MB per 300 DPI page while it
+// renders, measured on real FIA documents).
 var renderSlots = make(chan struct{}, runtime.NumCPU())
 
-// PDFPageCount returns the number of pages in a PDF.
-func PDFPageCount(pdfPath string) (int, error) {
-	doc, err := fitz.New(pdfPath)
+// PDFPageCount returns the number of pages in a PDF held in memory.
+func PDFPageCount(pdf []byte) (int, error) {
+	doc, err := fitz.NewFromMemory(pdf)
 	if err != nil {
 		return 0, fmt.Errorf("failed to open PDF: %v", err)
 	}
@@ -166,16 +181,17 @@ func PDFPageCount(pdfPath string) (int, error) {
 	return doc.NumPage(), nil
 }
 
-// RenderPages renders every page of a PDF to PNG in parallel, calling fn with
-// each page (0-based index) as soon as it is ready. fn is called concurrently
-// and in no particular order.
+// RenderPages renders every page of a PDF (held in memory; it must not be
+// modified while rendering) to PNG in parallel, calling fn with each page
+// (0-based index) as soon as it is ready. fn is called concurrently and in no
+// particular order.
 //
 // go-fitz serializes rendering per document behind a mutex, so each page is
 // rendered on its own handle.
-func RenderPages(ctx context.Context, pdfPath string, numPages int, fn func(page int, png []byte) error) error {
+func RenderPages(ctx context.Context, pdf []byte, numPages int, fn func(page int, png []byte) error) error {
 	ctxLog := log.WithRequestContext(ctx).
 		WithContext("method", "RenderPages").
-		WithContext("pdfPath", pdfPath)
+		WithContext("pdfBytes", len(pdf))
 
 	workers := min(numPages, cap(renderSlots))
 	ctxLog.Debug("Rendering PDF pages", "pages", numPages, "workers", workers)
@@ -216,7 +232,7 @@ func RenderPages(ctx context.Context, pdfPath string, numPages int, fn func(page
 				case <-ctx.Done():
 					return
 				}
-				img, err := renderPage(pdfPath, i)
+				img, err := renderPage(pdf, i)
 				<-renderSlots
 				if err != nil {
 					ctxLog.Error("Failed to convert page to image", "page", i+1, "error", err)
@@ -243,8 +259,8 @@ func RenderPages(ctx context.Context, pdfPath string, numPages int, fn func(page
 // renderPage renders one page on a fresh handle. Handles only live while a
 // render slot is held, so open handles are capped by renderSlots too; opening
 // is cheap next to rendering at 300 DPI.
-func renderPage(pdfPath string, page int) ([]byte, error) {
-	doc, err := fitz.New(pdfPath)
+func renderPage(pdf []byte, page int) ([]byte, error) {
+	doc, err := fitz.NewFromMemory(pdf)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open PDF: %v", err)
 	}

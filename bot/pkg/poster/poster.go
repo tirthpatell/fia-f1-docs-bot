@@ -3,7 +3,9 @@ package poster
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -18,18 +20,49 @@ import (
 var log = logger.Package("poster")
 
 const (
-	maxCharacterLimit    = 500
-	maxImagesPerPost     = 20
-	maxConcurrentUploads = 5
-	ellipsis             = "..."
-	TopicTag             = "F1Threads"
+	maxCharacterLimit = 500
+	maxImagesPerPost  = 20
+	// maxStagingPerDocument is how many images of one document are uploaded
+	// and turned into containers at once. One carousel's worth, so a whole
+	// chunk is staged in a single round: Threads takes about 4 s to create an
+	// image container however many are created together, so every extra round
+	// used to add about 4 s to the post.
+	maxStagingPerDocument = maxImagesPerPost
+	// maxContainerCreates caps container creation across all documents, so a
+	// burst of long documents cannot flood the Threads API.
+	maxContainerCreates = 24
+	ellipsis            = "..."
+	TopicTag            = "F1Threads"
+
+	threadsBaseURL = "https://graph.threads.net"
+	threadsTimeout = 30 * time.Second // per Threads API request
+	// warmEvery is how often Warm bothers to touch the Threads API.
+	warmEvery = 30 * time.Second
+	// containerPollInterval is how long the Threads library waits between
+	// status checks of a container it is about to publish.
+	containerPollInterval = 250 * time.Millisecond
 )
+
+// containerSlots enforces maxContainerCreates.
+var containerSlots = make(chan struct{}, maxContainerCreates)
+
+// containerPollWaits are the pauses between status checks of a new carousel
+// item container. Threads reports most containers IN_PROGRESS for 0.3–1.0 s
+// after the create call returns, so the checks start close together.
+var containerPollWaits = []time.Duration{
+	200 * time.Millisecond, 200 * time.Millisecond, 300 * time.Millisecond,
+	500 * time.Millisecond, 500 * time.Millisecond, 1 * time.Second,
+	1 * time.Second, 1 * time.Second, 2 * time.Second, 2 * time.Second,
+}
 
 // Poster is a struct that holds the configuration for the poster
 type Poster struct {
 	ThreadsClient   *threads.Client
 	PicsurClient    *utils.Client
 	ShortenerClient *utils.ShortenerClient
+
+	httpClient *http.Client // the Threads client's connection pool
+	lastWarm   atomic.Int64 // unix nanoseconds
 }
 
 // New creates a new Poster
@@ -37,11 +70,23 @@ func New(accessToken, userID, clientID, clientSecret, redirectURI, picsurAPI, pi
 	ctxLog := log.WithContext("method", "New")
 	ctxLog.Info("Creating new poster client")
 
+	// One connection pool for every Threads call, kept by the bot so Warm can
+	// open the connection before the first request of a burst needs it.
+	httpClient := utils.NewHTTPClient(threadsTimeout)
+
 	// Create threads client with existing token
 	threadsClient, err := threads.NewClientWithToken(accessToken, &threads.Config{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
 		RedirectURI:  redirectURI,
+		HTTPClient:   httpClient,
+		// A new container is usually ready within a second of being created,
+		// so check its status more often than the library's once a second
+		ContainerPollInterval: containerPollInterval,
+		// Only the new post's ID is used, so skip fetching the post again
+		SkipPostFetch: true,
+		// Surfaces the library's retries, rate-limit waits and errors
+		Logger: logger.Package("threads"),
 	})
 	if err != nil {
 		ctxLog.Error("Failed to create threads client", "error", err)
@@ -53,7 +98,35 @@ func New(accessToken, userID, clientID, clientSecret, redirectURI, picsurAPI, pi
 		ThreadsClient:   threadsClient,
 		PicsurClient:    utils.New(picsurAPI, picsurURL, picsurUploadURL),
 		ShortenerClient: utils.NewShortenerClient(shortenerAPIKey, shortenerURL),
+		httpClient:      httpClient,
 	}, nil
+}
+
+// Warm opens the connection to the Threads API so the first request of a
+// burst does not pay for the TLS handshake (0.1–0.25 s measured). It is
+// cheap, safe to call for every new document, and does nothing if called
+// again within warmEvery.
+func (p *Poster) Warm(ctx context.Context) {
+	if p.httpClient == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := p.lastWarm.Load()
+	if now-last < int64(warmEvery) || !p.lastWarm.CompareAndSwap(last, now) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, threadsBaseURL+"/", nil)
+	if err != nil {
+		return
+	}
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		log.WithRequestContext(ctx).Debug("Could not warm Threads connection", "error", err)
+		return
+	}
+	_ = resp.Body.Close()
 }
 
 // Media is a document's uploaded page images, with Threads carousel item
@@ -63,12 +136,14 @@ type Media struct {
 	containers []string // carousel item container per image; "" if none yet
 }
 
-// PrepareMedia uploads numImages images and creates their carousel item
-// containers (best effort; missing ones are created when posting). render must call emit once per index (0..numImages-1), from any
-// goroutine in any order; each image is staged as soon as it is emitted.
-// Creating containers early lets Threads process them while the summary is
-// still generating, so publishing rarely has to wait on them. The first
-// failure cancels the context passed to render.
+// PrepareMedia uploads numImages images, creates their carousel item
+// containers and waits for Threads to finish processing them (best effort;
+// missing ones are created when posting). render must call emit once per
+// index (0..numImages-1), from any goroutine in any order; each image is
+// staged as soon as it is emitted. Doing this early lets Threads process the
+// images while the summary is still generating, so the carousel can be
+// created the moment both are ready. The first failure cancels the context
+// passed to render.
 func (p *Poster) PrepareMedia(ctx context.Context, numImages int, render func(ctx context.Context, emit func(i int, png []byte) error) error) (*Media, error) {
 	start := time.Now()
 	ctxLog := log.WithRequestContext(ctx).
@@ -84,23 +159,35 @@ func (p *Poster) PrepareMedia(ctx context.Context, numImages int, render func(ct
 		containers: make([]string, numImages),
 	}
 
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(maxConcurrentUploads)
+	stageCtx, cancelStage := context.WithCancel(ctx)
+	defer cancelStage()
+	g, gctx := errgroup.WithContext(stageCtx)
+	g.SetLimit(maxStagingPerDocument)
 
 	renderErr := render(gctx, func(i int, png []byte) error {
 		if i < 0 || i >= numImages {
 			return fmt.Errorf("image index %d out of range [0, %d)", i, numImages)
 		}
-		// Blocks at the limit, throttling rendering to the upload rate
+		// Blocks at the limit, throttling rendering to the staging rate
 		g.Go(func() error { return p.stageImage(gctx, m, i, png) })
 		return nil
 	})
+	// A staging failure cancels rendering, so then it is the root cause. If
+	// rendering failed on its own, the document is dropped: stop the uploads
+	// and containers still in progress for it rather than waiting them out.
+	renderFailedFirst := renderErr != nil && gctx.Err() == nil
+	if renderFailedFirst {
+		cancelStage()
+	}
 	stageErr := g.Wait()
 
-	// A staging failure cancels rendering, so it is the root cause
 	err := stageErr
-	if err == nil {
+	if err == nil || renderFailedFirst {
 		err = renderErr
+	}
+	if err == nil {
+		// Container steps report nothing on a cancelled context, so check it
+		err = ctx.Err()
 	}
 	if err == nil {
 		for i, url := range m.urls {
@@ -123,7 +210,7 @@ func (p *Poster) PrepareMedia(ctx context.Context, numImages int, render func(ct
 }
 
 // stageImage uploads image i and, if it goes into a carousel, creates its
-// carousel item container.
+// carousel item container and waits until Threads has processed it.
 func (p *Poster) stageImage(ctx context.Context, m *Media, i int, png []byte) error {
 	ctxLog := log.WithRequestContext(ctx).
 		WithContext("method", "stageImage").
@@ -140,15 +227,60 @@ func (p *Poster) stageImage(ctx context.Context, m *Media, i int, png []byte) er
 	if !inCarousel(i, len(m.urls), maxImagesPerPost) {
 		return nil
 	}
+	select {
+	case containerSlots <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	// Not fatal: postCarousel retries at post time, so a failure here only
 	// costs its reply chunk (if any), as under the loss-tolerant reply policy.
 	containerID, err := p.ThreadsClient.CreateMediaContainer(ctx, threads.MediaTypeImage, url, "")
+	<-containerSlots
 	if err != nil {
 		ctxLog.Warn("Failed to create media container; will retry when posting", "error", err)
 		return nil
 	}
+
+	if p.containerFailed(ctx, containerID) {
+		ctxLog.Warn("Threads could not process the media container; will retry when posting", "container", containerID)
+		return nil
+	}
 	m.containers[i] = string(containerID)
 	return nil
+}
+
+// containerFailed waits for a new carousel item container to finish
+// processing and reports whether Threads rejected it. The carousel can only
+// be created once every item is FINISHED, and the library checks that just
+// once a second, so finding out here, in parallel with the other pages and
+// the summary, keeps that wait off the posting path.
+//
+// Anything short of a definite failure (still processing after the last
+// check, a status call that errors, a cancelled context) reports false: the
+// library checks again when the carousel is posted.
+func (p *Poster) containerFailed(ctx context.Context, id threads.ContainerID) bool {
+	for attempt := 0; ; attempt++ {
+		status, err := p.ThreadsClient.GetContainerStatus(ctx, id)
+		if err != nil {
+			return false
+		}
+		switch status.Status {
+		case threads.ContainerStatusFinished:
+			return false
+		case threads.ContainerStatusError, threads.ContainerStatusExpired:
+			return true
+		}
+		if attempt >= len(containerPollWaits) {
+			return false
+		}
+		timer := time.NewTimer(containerPollWaits[attempt])
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		}
+	}
 }
 
 // ShortenURL returns the shortened url, or "" if url is empty or shortening
@@ -212,7 +344,8 @@ func (p *Poster) Post(ctx context.Context, media *Media, title string, publishTi
 			"total_duration_ms", time.Since(start).Milliseconds())
 		return err
 	}
-	ctxLog.Info("Root post published", "post_id", rootPost.ID, "images", len(chunks[0]))
+	ctxLog.Info("Root post published", "post_id", rootPost.ID, "images", len(chunks[0]),
+		"posting_duration_ms", time.Since(start).Milliseconds())
 
 	// Chain replies for the remaining chunks. chunk_index in logs is 1-based;
 	// the root post is chunk 1, the first reply is chunk 2, etc.

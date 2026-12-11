@@ -16,7 +16,7 @@ COPY cmd cmd
 COPY pkg pkg
 
 # Enable CGO and build
-RUN CGO_ENABLED=1 GOOS=linux go build -o /app ./cmd/svc/main.go
+RUN CGO_ENABLED=1 GOOS=linux go build -o /app ./cmd/svc
 
 FROM --platform=linux/amd64 debian:stable-slim
 

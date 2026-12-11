@@ -2,14 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -24,11 +23,33 @@ import (
 )
 
 const (
-	maxConcurrentProcessing = 5               // Maximum number of documents to process concurrently
-	tempDir                 = "temp"          // Temporary directory for downloaded PDFs
+	// Maximum number of documents to process concurrently. Matches the
+	// default DOCUMENTS_TO_FETCH so a burst of documents (after a race, say)
+	// is handled at once instead of queueing behind the first few. Page
+	// rendering and Threads container creation have their own global limits.
+	maxConcurrentProcessing = 16
 	shortRetryInterval      = 1 * time.Minute // Short retry interval for DB connection
 	longRetryInterval       = 5 * time.Minute // Long retry interval for DB connection
 	serviceName             = "f1-docs-bot"   // Service name for logging
+
+	// activeWindow is how long after the last new document the bot keeps
+	// checking at the faster SCRAPE_INTERVAL_ACTIVE rate. A day covers the
+	// overnight gaps of a race weekend.
+	activeWindow = 24 * time.Hour
+	// How long to stop checking after fia.com answers 403 or 429. Doubles on
+	// every further refusal, up to the maximum.
+	minBlockedPause = 2 * time.Minute
+	maxBlockedPause = 30 * time.Minute
+	// The longest Retry-After the bot will honour; a bad header must not
+	// stop the checks for days.
+	maxRetryAfter = time.Hour
+	// How long a document that is already being posted may keep going after
+	// a shutdown starts, so it is recorded and not posted again after the
+	// restart. Must stay below the shutdown wait at the end of main, and the
+	// container needs a stop grace period at least that long.
+	shutdownGrace = 20 * time.Second
+	// How often the "nothing new" status line is logged
+	statusLogInterval = 5 * time.Minute
 )
 
 // Global logger
@@ -39,6 +60,29 @@ var log *logger.Logger
 // self-healing pool, so a successful ping is all that is needed to recover.
 // Returns false if the context was cancelled (shutdown requested).
 func waitForDBConnection(ctx context.Context, store storage.StorageInterface) bool {
+	return waitForDB(ctx, store, func(failures int) time.Duration {
+		if failures == 1 {
+			return shortRetryInterval
+		}
+		return longRetryInterval
+	})
+}
+
+// recordDBWait is how long to wait before checking the database again while
+// a posted document waits to be recorded: 1 s, 2 s, 4 s ... up to a minute.
+// The first waits are short so that a brief outage is over within
+// shutdownGrace, where waitForDBConnection would sleep through all of it.
+func recordDBWait(failures int) time.Duration {
+	if failures > 6 { // 1 s << 6 is already past the cap
+		return time.Minute
+	}
+	return time.Second << (failures - 1)
+}
+
+// waitForDB waits until the database is reachable. wait gives the pause
+// before each further check, counting failed checks from 1. Returns false if
+// the context was cancelled first.
+func waitForDB(ctx context.Context, store storage.StorageInterface, wait func(failures int) time.Duration) bool {
 	// Get context-aware logger
 	dbLog := log.WithRequestContext(ctx).WithContext("component", "database")
 
@@ -49,8 +93,8 @@ func waitForDBConnection(ctx context.Context, store storage.StorageInterface) bo
 
 	dbLog.Error("Database connection lost", "error", err)
 
-	interval := shortRetryInterval
-	for {
+	for failures := 1; ; failures++ {
+		interval := wait(failures)
 		dbLog.Info("Waiting before retrying", "interval", interval)
 
 		select {
@@ -61,19 +105,26 @@ func waitForDBConnection(ctx context.Context, store storage.StorageInterface) bo
 
 		if err := store.CheckConnection(ctx); err != nil {
 			dbLog.Error("Database still unreachable", "error", err)
-			interval = longRetryInterval
-		} else {
-			dbLog.Info("Database connection re-established")
-			return true
+			continue
 		}
+		dbLog.Info("Database connection re-established")
+		return true
 	}
 }
 
 // sleepOrShutdown sleeps for the given duration. Returns false if the context
 // was cancelled (shutdown requested) before the duration elapsed.
 func sleepOrShutdown(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 	select {
-	case <-time.After(d):
+	case <-timer.C:
 		return true
 	case <-ctx.Done():
 		return false
@@ -129,12 +180,6 @@ func main() {
 		"num_cpu", runtime.NumCPU(),
 	)
 
-	// Create temp directory if it doesn't exist
-	if err := os.MkdirAll(tempDir, 0755); err != nil {
-		appLog.Error("Failed to create temp directory", "error", err)
-		os.Exit(1)
-	}
-
 	// Initialize storage based on configuration
 	appLog.Info("Initializing PostgreSQL storage")
 	store, err := storage.NewPostgres(
@@ -162,6 +207,8 @@ func main() {
 	summarizer, err := summary.New(summary.Config{
 		APIKey: cfg.GeminiAPIKey,
 		Models: cfg.GeminiModels,
+		// No client timeout: every summary attempt has its own deadline
+		HTTPClient: utils.NewHTTPClient(0),
 	})
 	if err != nil {
 		appLog.Error("Failed to initialize summarizer", "error", err)
@@ -280,13 +327,230 @@ func main() {
 	}()
 
 	// Workers outlive the cycle that started them so a slow document doesn't
-	// delay the next scrape. inFlight (DocKeys) stops double-starts.
+	// delay the next check. inFlight (DocKeys) stops double-starts.
 	var (
 		workers    sync.WaitGroup
 		semaphore  = make(chan struct{}, maxConcurrentProcessing)
 		inFlightMu sync.Mutex
 		inFlight   = make(map[string]bool)
+		// retries holds documents whose processing failed, with when to try
+		// again. Checks can be seconds apart, so a document that keeps
+		// failing must not be restarted on every one of them.
+		retries = newRetryTracker()
+		// postedNotRecorded holds documents that were posted but could not be
+		// written to the database, so this process never posts them again.
+		postedNotRecorded = make(map[string]bool)
 	)
+
+	sched := newPollSchedule(
+		time.Duration(cfg.ScrapeInterval)*time.Second,
+		time.Duration(cfg.ScrapeIntervalActive)*time.Second,
+	)
+	appLog.Info("Polling schedule",
+		"full_page_seconds", cfg.ScrapeInterval,
+		"active_seconds", cfg.ScrapeIntervalActive)
+
+	// Polling state, used by the polling goroutine only
+	var (
+		lastGoodCheck time.Time // start of the last check that completed
+		statusSince   = time.Now()
+		checks        int
+		failedChecks  int
+	)
+
+	// runCycle checks for new documents once and starts a worker for each
+	// new one. now is when the check started.
+	runCycle := func(now time.Time) {
+		// sessionID ties together all logs for one check (cycle-level ops +
+		// all worker goroutines).
+		cycleCtx, _ := logger.NewSessionContextFrom(bgCtx)
+		cycleLog := log.WithRequestContext(cycleCtx).WithContext("component", "main_cycle")
+
+		listed := 0
+		// Checks can run every few seconds, so the routine lines are Debug
+		// and one status line is logged every statusLogInterval instead.
+		defer func() {
+			if time.Since(statusSince) < statusLogInterval {
+				return
+			}
+			mode := "idle"
+			if sched.isActive(time.Now()) {
+				mode = "active"
+			}
+			cycleLog.Info("Polling status",
+				"checks", checks,
+				"failed_checks", failedChecks,
+				"mode", mode,
+				"interval_seconds", sched.interval(time.Now()).Seconds(),
+				"documents_listed", listed)
+			statusSince, checks, failedChecks = time.Now(), 0, 0
+		}()
+
+		docs, source, err := listDocuments(cycleCtx, sc, sched, cfg.DocumentsToFetch, now)
+		if source == sourceNone {
+			return // nothing to ask this time; see listDocuments
+		}
+		checks++
+		cycleLog.Debug("Checked for new documents", "source", source)
+		if err != nil {
+			failedChecks++
+			var blocked *scraper.BlockedError
+			switch {
+			case errors.As(err, &blocked):
+				pause := sched.blocked(blocked.RetryAfter, time.Now())
+				cycleLog.Warn("fia.com refused the request; pausing checks",
+					"status", blocked.StatusCode,
+					"pause_seconds", pause.Seconds())
+			case bgCtx.Err() != nil:
+				// Shutting down
+			default:
+				cycleLog.SampledError("fetch_documents", "Error fetching documents", "error", err, "source", source)
+			}
+			return
+		}
+		sched.unblocked()
+		fetched := time.Now()
+		listed = len(docs)
+
+		if len(docs) == 0 {
+			cycleLog.Debug("No documents found for the current Grand Prix")
+			lastGoodCheck = now
+			return
+		}
+		cycleLog.Debug("Documents fetched", "count", len(docs), "source", source)
+
+		// After a restart the bot does not know when it last saw a new
+		// document; the newest one's publish time stands in.
+		sched.seed(docs[0].Published, now)
+
+		// Snapshot before querying the DB: workers leave inFlight only after
+		// recording their document, so anything missing from the snapshot
+		// is either unstarted or already visible to FilterProcessed.
+		inFlightMu.Lock()
+		busy := maps.Clone(inFlight)
+		posted := maps.Clone(postedNotRecorded)
+		inFlightMu.Unlock()
+
+		// Check which documents are already processed in a single query.
+		// On error, skip the cycle rather than assume "not processed" —
+		// proceeding on a failed check could re-post documents.
+		alreadyProcessed, err := store.FilterProcessed(cycleCtx, docs)
+		if err != nil {
+			failedChecks++
+			cycleLog.Error("Error checking processed documents", "error", err)
+			return
+		}
+
+		// Track documents per outcome for one log line each. Slices (not
+		// title-keyed maps) so same-title documents with different URLs are
+		// each counted.
+		var skippedDocs, inProgressDocs, waitingDocs, newDocs, retryDocs []string
+
+		// The listing can repeat a document; handle each one once
+		seenThisCycle := make(map[string]bool, len(docs))
+
+		for _, doc := range docs {
+			key := storage.DocKey(doc.Title, doc.URL)
+			if seenThisCycle[key] {
+				continue
+			}
+			seenThisCycle[key] = true
+
+			// Skip already processed documents
+			if alreadyProcessed[key] || posted[key] {
+				skippedDocs = append(skippedDocs, doc.Title)
+				continue
+			}
+
+			if busy[key] {
+				inProgressDocs = append(inProgressDocs, doc.Title)
+				continue
+			}
+
+			if !retries.due(key, now) {
+				waitingDocs = append(waitingDocs, doc.Title)
+				continue
+			}
+
+			// A document that failed before is a retry, not a new arrival:
+			// it must not keep the faster checks switched on.
+			if retries.failures(key) > 0 {
+				retryDocs = append(retryDocs, doc.Title)
+			} else {
+				newDocs = append(newDocs, doc.Title)
+			}
+			inFlightMu.Lock()
+			inFlight[key] = true
+			inFlightMu.Unlock()
+			workers.Add(1)
+
+			go func(document *scraper.Document, key string) {
+				defer workers.Done()
+
+				outcome := docFailed
+				// Must run after processDocument (see snapshot comment)
+				defer func() {
+					// The retry time is set before the document leaves
+					// inFlight, so a check that runs in between cannot
+					// restart a failed document straight away.
+					if outcome == docFailed {
+						retries.failed(key, time.Now())
+					} else {
+						retries.clear(key)
+					}
+					inFlightMu.Lock()
+					if outcome == docPostedNotRecorded {
+						postedNotRecorded[key] = true
+					}
+					delete(inFlight, key)
+					inFlightMu.Unlock()
+				}()
+
+				// Limit concurrency using semaphore
+				select {
+				case semaphore <- struct{}{}:
+				case <-bgCtx.Done():
+					return
+				}
+				defer func() { <-semaphore }()
+
+				// Each goroutine gets its own requestID so its logs can be
+				// isolated from other concurrent workers. sessionID from
+				// cycleCtx is inherited, linking this back to the cycle.
+				docCtx, _ := logger.NewRequestContextFrom(cycleCtx)
+				docLog := log.WithRequestContext(docCtx).
+					WithContext("component", "document_processor")
+
+				docLog.Info("Processing new document", "title", document.Title)
+				outcome = processDocument(docCtx, document, fetched, sc, summarizer, pstr, store)
+			}(doc, key)
+		}
+
+		if len(newDocs) > 0 {
+			sched.sawNewDocument(now)
+			fields := []any{"count", len(newDocs), "documents", newDocs, "source", source}
+			if !lastGoodCheck.IsZero() {
+				// The documents appeared somewhere between the start of the
+				// last completed check and this listing, so this is the
+				// longest they can have waited to be noticed.
+				fields = append(fields, "detect_window_ms", fetched.Sub(lastGoodCheck).Milliseconds())
+			}
+			cycleLog.Info("New document(s) found", fields...)
+		}
+		if len(retryDocs) > 0 {
+			cycleLog.Info("Retrying document(s) after an earlier failure", "count", len(retryDocs), "documents", retryDocs)
+		}
+		if len(skippedDocs) > 0 {
+			cycleLog.Debug("Skipping already processed document(s)", "count", len(skippedDocs), "documents", skippedDocs)
+		}
+		if len(inProgressDocs) > 0 {
+			cycleLog.Debug("Document(s) still being processed from an earlier cycle", "count", len(inProgressDocs), "documents", inProgressDocs)
+		}
+		if len(waitingDocs) > 0 {
+			cycleLog.Debug("Document(s) waiting to be retried after a failure", "count", len(waitingDocs), "documents", waitingDocs)
+		}
+		lastGoodCheck = now
+	}
 
 	// Start main processing loop in a goroutine
 	go func() {
@@ -295,23 +559,14 @@ func main() {
 			done <- true
 		}()
 
+		next := time.Now()
 		for {
 			// bgCtx is cancelled by main() on shutdown. Watching it here
 			// (rather than shutdownChan, whose single signal is consumed by
 			// main's blocking receive) is what lets this loop actually exit.
-			select {
-			case <-bgCtx.Done():
+			if !sleepOrShutdown(bgCtx, time.Until(next)) {
 				return
-			default:
-				// Continue with normal processing
 			}
-
-			// Create a session context for this cycle. sessionID ties together all
-			// logs for one scrape cycle (cycle-level ops + all worker goroutines).
-			cycleCtx, _ := logger.NewSessionContextFrom(bgCtx)
-			cycleLog := log.WithRequestContext(cycleCtx).WithContext("component", "main_cycle")
-
-			cycleLog.Info("Checking for new documents")
 
 			// Check database connection before processing
 			// This will wait until connection is established or shutdown
@@ -319,151 +574,11 @@ func main() {
 				return
 			}
 
-			docs, err := sc.FetchLatestDocuments(cycleCtx, cfg.DocumentsToFetch)
-			if err != nil {
-				cycleLog.Error("Error fetching documents", "error", err)
-				cycleLog.Info("Sleeping before retrying", "seconds", cfg.ScrapeInterval)
-				if !sleepOrShutdown(bgCtx, time.Duration(cfg.ScrapeInterval)*time.Second) {
-					return
-				}
-				continue
-			}
-
-			if len(docs) == 0 {
-				cycleLog.Info("No documents found for the current Grand Prix")
-				cycleLog.Info("Sleeping before retrying", "seconds", cfg.ScrapeInterval)
-				if !sleepOrShutdown(bgCtx, time.Duration(cfg.ScrapeInterval)*time.Second) {
-					return
-				}
-				continue
-			}
-
-			cycleLog.Info("Documents fetched", "count", len(docs))
-
-			// Snapshot before querying the DB: workers leave inFlight only after
-			// recording their document, so anything missing from the snapshot
-			// is either unstarted or already visible to FilterProcessed.
-			inFlightMu.Lock()
-			busy := maps.Clone(inFlight)
-			inFlightMu.Unlock()
-
-			// Check which documents are already processed in a single query.
-			// On error, skip the cycle rather than assume "not processed" —
-			// proceeding on a failed check could re-post documents.
-			alreadyProcessed, err := store.FilterProcessed(cycleCtx, docs)
-			if err != nil {
-				cycleLog.Error("Error checking processed documents", "error", err)
-				cycleLog.Info("Sleeping before retrying", "seconds", cfg.ScrapeInterval)
-				if !sleepOrShutdown(bgCtx, time.Duration(cfg.ScrapeInterval)*time.Second) {
-					return
-				}
-				continue
-			}
-
-			// Track skipped documents for a single summary log line. A slice
-			// (not a title-keyed map) so same-title documents with different
-			// URLs are each counted.
-			var skippedDocs, inProgressDocs []string
-
-			// The listing can repeat a document; handle each one once
-			seenThisCycle := make(map[string]bool, len(docs))
-
-			for _, doc := range docs {
-				key := storage.DocKey(doc.Title, doc.URL)
-				if seenThisCycle[key] {
-					continue
-				}
-				seenThisCycle[key] = true
-
-				// Skip already processed documents (checked before the recall
-				// handling so it covers recalled documents too)
-				if alreadyProcessed[key] {
-					skippedDocs = append(skippedDocs, doc.Title)
-					continue
-				}
-
-				if busy[key] {
-					inProgressDocs = append(inProgressDocs, doc.Title)
-					continue
-				}
-
-				// Check if this is a recalled document by its title
-				if sc.IsRecalledDocument(*doc) {
-					cycleLog.Info("Detected recalled document from title", "document", doc.Title)
-
-					// Process recalled document specially
-					cycleLog.Info("Posting recalled document notice")
-					err := postRecalledDocumentNotice(cycleCtx, pstr, doc)
-					if err != nil {
-						cycleLog.Error("Error posting recalled document notice", "error", err)
-						// Skip marking as processed if posting the notice failed, allow retry next cycle
-						continue
-					}
-
-					// Mark as processed only if the notice was successfully posted
-					cycleLog.Info("Marking recalled document as processed")
-					err = store.AddProcessedDocument(cycleCtx, storage.ProcessedDocument{
-						Title:     doc.Title,
-						URL:       doc.URL,
-						Timestamp: doc.Published,
-					})
-					if err != nil {
-						cycleLog.Error("Error updating storage", "error", err)
-					}
-
-					// Include in the skipped-documents summary log
-					skippedDocs = append(skippedDocs, doc.Title)
-
-					continue
-				}
-
-				inFlightMu.Lock()
-				inFlight[key] = true
-				inFlightMu.Unlock()
-				workers.Add(1)
-
-				go func(document *scraper.Document, key string) {
-					defer workers.Done()
-					// Must run after processDocument (see snapshot comment)
-					defer func() {
-						inFlightMu.Lock()
-						delete(inFlight, key)
-						inFlightMu.Unlock()
-					}()
-
-					// Limit concurrency using semaphore
-					select {
-					case semaphore <- struct{}{}:
-					case <-bgCtx.Done():
-						return
-					}
-					defer func() { <-semaphore }()
-
-					// Each goroutine gets its own requestID so its logs can be
-					// isolated from other concurrent workers. sessionID from
-					// cycleCtx is inherited, linking this back to the cycle.
-					docCtx, _ := logger.NewRequestContextFrom(cycleCtx)
-					docLog := log.WithRequestContext(docCtx).
-						WithContext("component", "document_processor")
-
-					docLog.Info("Processing new document", "title", document.Title)
-					processDocument(docCtx, document, sc, summarizer, pstr, store)
-				}(doc, key)
-			}
-
-			// Log skipped documents after the loop (if any)
-			if len(skippedDocs) > 0 {
-				cycleLog.Info("Skipping already processed document(s)", "count", len(skippedDocs), "documents", skippedDocs)
-			}
-
-			if len(inProgressDocs) > 0 {
-				cycleLog.Info("Document(s) still being processed from an earlier cycle", "count", len(inProgressDocs), "documents", inProgressDocs)
-			}
-
-			cycleLog.Info("Sleeping before next check", "seconds", cfg.ScrapeInterval)
-			if !sleepOrShutdown(bgCtx, time.Duration(cfg.ScrapeInterval)*time.Second) {
-				return
-			}
+			started := time.Now()
+			runCycle(started)
+			// Checks run at a fixed rate: the next one is timed from the
+			// start of this one, so a slow fetch does not stretch the gap.
+			next = sched.nextCheck(started, time.Now())
 		}
 	}()
 
@@ -502,145 +617,226 @@ func main() {
 	)
 }
 
-// processDocument handles all steps for a single document
-func processDocument(ctx context.Context, doc *scraper.Document, sc *scraper.Scraper, summarizer *summary.Summarizer, pstr *poster.Poster, store storage.StorageInterface) {
+// finishContext returns a context for work that must not be dropped half
+// done. It keeps parent's values but is not cancelled together with parent:
+// it is cancelled grace after parent is, or when the returned function is
+// called.
+func finishContext(parent context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	stop := context.AfterFunc(parent, func() {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-ctx.Done():
+		}
+	})
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// docOutcome is how processing one document ended.
+type docOutcome int
+
+const (
+	docFailed            docOutcome = iota // nothing was posted; try again later
+	docDone                                // posted (or handled) and recorded
+	docPostedNotRecorded                   // posted, but the database write failed
+)
+
+// processDocument handles all steps for a single document. seen is when the
+// document was first noticed in a listing.
+func processDocument(ctx context.Context, doc *scraper.Document, seen time.Time, sc *scraper.Scraper, summarizer *summary.Summarizer, pstr *poster.Poster, store storage.StorageInterface) docOutcome {
 	// Get logger from context for this document
 	docLog := log.WithRequestContext(ctx).
 		WithContext("component", "document_processor")
+	start := time.Now()
 
-	// Create a unique directory for this document
-	docDir := filepath.Join(tempDir, fmt.Sprintf("%d", time.Now().UnixNano()))
-	if err := os.MkdirAll(docDir, 0755); err != nil {
-		docLog.Error("Error creating directory for document", "error", err)
-		return
+	// A recalled document only gets a text notice; nothing to download
+	if sc.IsRecalledDocument(*doc) {
+		docLog.Info("Detected recalled document from title", "document", doc.Title)
+		return handleRecalledDocument(ctx, doc, pstr, store)
 	}
-	defer func(path string) {
-		err := os.RemoveAll(path)
-		if err != nil {
-			docLog.Error("Error removing directory for document", "error", err)
-		}
-	}(docDir) // Clean up when done
 
-	// Download the document
-	docLog.Debug("Downloading document")
-	pdfPath, err := sc.DownloadDocument(ctx, *doc, docDir)
-	if err != nil {
-		// Check if this is a recalled document
-		if strings.Contains(err.Error(), "document has been recalled") ||
-			strings.Contains(err.Error(), "invalid PDF file (possibly recalled)") {
-			docLog.Info("Detected recalled document")
-
-			// Post a text-only message about the recalled document
-			docLog.Info("Posting recalled document notice")
-			err = postRecalledDocumentNotice(ctx, pstr, doc)
-			if err != nil {
-				docLog.Error("Error posting recalled document notice", "error", err)
-				return
-			}
-
-			// Check database connection before updating
-			if !waitForDBConnection(ctx, store) {
-				return
-			}
-
-			// Mark as processed to avoid repeated attempts
-			docLog.Info("Marking recalled document as processed")
-			err = store.AddProcessedDocument(ctx, storage.ProcessedDocument{
-				Title:     doc.Title,
-				URL:       doc.URL,
-				Timestamp: doc.Published,
-			})
-			if err != nil {
-				docLog.Error("Error updating storage", "error", err)
-			}
-
-			return
-		}
-
-		docLog.Error("Error downloading document", "error", err)
-		return
-	}
-	docLog.Info("Downloaded Document")
-
-	// Summary, short link and media pipeline are independent; run them
-	// concurrently.
+	// The short link and the connections to Threads and the summary provider
+	// do not need the PDF, so they start while it downloads.
 	sideCtx, cancelSide := context.WithCancel(ctx)
 	defer cancelSide()
 
 	var (
-		sideWG    sync.WaitGroup
-		aiSummary string
-		shortURL  string
+		sideWG      sync.WaitGroup
+		aiSummary   string
+		shortURL    string
+		summaryTook time.Duration
 	)
-	sideWG.Add(2)
-	go func() {
-		defer sideWG.Done()
+	sideWG.Go(func() {
+		shortURL = pstr.ShortenURL(sideCtx, utils.EncodeURL(doc.URL))
+	})
+	go pstr.Warm(ctx)
+	go summarizer.Warm(ctx)
+
+	// Download the document
+	docLog.Debug("Downloading document")
+	pdf, err := sc.DownloadDocument(ctx, *doc)
+	if err != nil {
+		cancelSide()
+		sideWG.Wait()
+
+		// A body that is not a PDF means the document was recalled
+		if errors.Is(err, scraper.ErrRecalled) {
+			docLog.Info("Detected recalled document")
+			return handleRecalledDocument(ctx, doc, pstr, store)
+		}
+
+		docLog.Error("Error downloading document", "error", err)
+		return docFailed
+	}
+	downloadTook := time.Since(start)
+	docLog.Info("Downloaded Document", "bytes", len(pdf), "duration_ms", downloadTook.Milliseconds())
+
+	// Summary and media pipeline are independent; run them concurrently.
+	// mediaReady tells the summarizer when the post is waiting on the text.
+	mediaReady := make(chan struct{})
+	sideWG.Go(func() {
 		docLog.Debug("Generating AI summary")
-		s, err := summarizer.GenerateSummary(sideCtx, pdfPath)
+		summaryStart := time.Now()
+		s, err := summarizer.GenerateSummary(sideCtx, pdf, mediaReady)
+		summaryTook = time.Since(summaryStart)
 		if err != nil {
 			docLog.Error("Error generating summary", "error", err)
 			// Continue with posting even if summary generation fails
 			return
 		}
 		aiSummary = s
-	}()
-	go func() {
-		defer sideWG.Done()
-		shortURL = pstr.ShortenURL(sideCtx, utils.EncodeURL(doc.URL))
-	}()
+	})
 
 	docLog.Info("Converting PDF to images")
-	media, numPages, err := prepareMedia(ctx, pstr, pdfPath)
+	mediaStart := time.Now()
+	media, numPages, err := prepareMedia(ctx, pstr, pdf)
+	close(mediaReady)
 	if err != nil {
 		docLog.Error("Error processing document", "error", err)
-		// Wait for the side work before the deferred cleanup deletes the PDF
 		cancelSide()
 		sideWG.Wait()
-		return
+		return docFailed
 	}
-	docLog.Info("Converted PDF to images and uploaded them", "pages", numPages)
+	mediaTook := time.Since(mediaStart)
+	docLog.Info("Converted PDF to images and uploaded them", "pages", numPages, "duration_ms", mediaTook.Milliseconds())
 
 	sideWG.Wait()
 
+	// Nothing has been published yet, so a shutdown can still drop the
+	// document; it is picked up again after the restart.
+	if ctx.Err() != nil {
+		return docFailed
+	}
+	// From here on a shutdown must not interrupt the work: a post that went
+	// out but was not recorded would be posted again after the restart.
+	ctx, cancelFinish := finishContext(ctx, shutdownGrace)
+	defer cancelFinish()
+
 	docLog.Info("Posting document to Threads")
+	postStart := time.Now()
 	err = pstr.Post(ctx, media, doc.Title, doc.Published, shortURL, aiSummary)
 	if err != nil {
 		docLog.Error("Error posting to Threads", "error", err)
-		return
+		return docFailed
 	}
+	posted := time.Now()
 
-	docLog.Info("Successfully posted to Threads")
-
-	// Check database connection before updating
-	if !waitForDBConnection(ctx, store) {
-		docLog.Warn("Shutdown during DB write — document was posted but not recorded; may be re-posted on next start",
-			"title", doc.Title, "url", doc.URL)
-		return
-	}
+	// One line with where the time went, from first sight to the post
+	docLog.Info("Successfully posted to Threads",
+		"pages", numPages,
+		"queue_ms", start.Sub(seen).Milliseconds(),
+		"download_ms", downloadTook.Milliseconds(),
+		"summary_ms", summaryTook.Milliseconds(),
+		"media_ms", mediaTook.Milliseconds(),
+		"post_ms", posted.Sub(postStart).Milliseconds(),
+		"total_ms", posted.Sub(seen).Milliseconds())
 
 	// Update storage after successful posting
 	docLog.Debug("Marking document as processed")
-	err = store.AddProcessedDocument(ctx, storage.ProcessedDocument{
-		Title:     doc.Title,
-		URL:       doc.URL,
-		Timestamp: doc.Published,
-	})
-	if err != nil {
-		docLog.Error("Error updating storage", "error", err)
+	if !recordProcessed(ctx, store, doc) {
+		docLog.Warn("Document was posted but not recorded; may be re-posted after a restart",
+			"title", doc.Title, "url", doc.URL)
+		return docPostedNotRecorded
 	}
 
 	docLog.Info("Document processing complete")
+	return docDone
+}
+
+// handleRecalledDocument posts the recall notice and records the document.
+func handleRecalledDocument(ctx context.Context, doc *scraper.Document, pstr *poster.Poster, store storage.StorageInterface) docOutcome {
+	docLog := log.WithRequestContext(ctx).
+		WithContext("component", "document_processor")
+
+	if ctx.Err() != nil {
+		return docFailed
+	}
+	// As in processDocument: a shutdown must not land between the notice
+	// going out and the document being recorded.
+	ctx, cancelFinish := finishContext(ctx, shutdownGrace)
+	defer cancelFinish()
+
+	// Post a text-only message about the recalled document
+	docLog.Info("Posting recalled document notice")
+	if err := postRecalledDocumentNotice(ctx, pstr, doc); err != nil {
+		// Not marked as processed, so it is retried later
+		docLog.Error("Error posting recalled document notice", "error", err)
+		return docFailed
+	}
+
+	// Mark as processed to avoid repeated attempts
+	docLog.Info("Marking recalled document as processed")
+	if !recordProcessed(ctx, store, doc) {
+		docLog.Warn("Recall notice was posted but not recorded; may be re-posted after a restart",
+			"title", doc.Title, "url", doc.URL)
+		return docPostedNotRecorded
+	}
+	return docDone
+}
+
+// recordProcessed writes the document to the database, retrying a few times:
+// the post is already public, and a document that is posted but not recorded
+// would be posted again. Returns false if it could not be recorded.
+func recordProcessed(ctx context.Context, store storage.StorageInterface, doc *scraper.Document) bool {
+	docLog := log.WithRequestContext(ctx).
+		WithContext("component", "document_processor")
+
+	const attempts = 4
+	for attempt := 1; ; attempt++ {
+		// Waits until the database is reachable; false means shutdown
+		if !waitForDB(ctx, store, recordDBWait) {
+			return false
+		}
+		err := store.AddProcessedDocument(ctx, storage.ProcessedDocument{
+			Title:     doc.Title,
+			URL:       doc.URL,
+			Timestamp: doc.Published,
+		})
+		if err == nil {
+			return true
+		}
+		docLog.Error("Error updating storage", "error", err, "attempt", attempt)
+		if attempt == attempts || !sleepOrShutdown(ctx, time.Duration(attempt)*2*time.Second) {
+			return false
+		}
+	}
 }
 
 // prepareMedia renders the PDF's pages and stages them for posting. Returns
 // the page count.
-func prepareMedia(ctx context.Context, pstr *poster.Poster, pdfPath string) (*poster.Media, int, error) {
-	numPages, err := utils.PDFPageCount(pdfPath)
+func prepareMedia(ctx context.Context, pstr *poster.Poster, pdf []byte) (*poster.Media, int, error) {
+	numPages, err := utils.PDFPageCount(pdf)
 	if err != nil {
 		return nil, 0, err
 	}
 	media, err := pstr.PrepareMedia(ctx, numPages, func(ctx context.Context, emit func(int, []byte) error) error {
-		return utils.RenderPages(ctx, pdfPath, numPages, emit)
+		return utils.RenderPages(ctx, pdf, numPages, emit)
 	})
 	return media, numPages, err
 }
