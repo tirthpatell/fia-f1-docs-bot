@@ -18,9 +18,8 @@ import (
 	"github.com/tirthpatell/threads-go"
 )
 
-// fakeThreads is a minimal Threads Graph API: containers are FINISHED at once
-// unless told otherwise, and it records carousel item containers and
-// published posts.
+// fakeThreads is a minimal Threads Graph API. Containers are FINISHED at once
+// unless told otherwise.
 type fakeThreads struct {
 	mu          sync.Mutex
 	nextID      atomic.Int64
@@ -31,15 +30,13 @@ type fakeThreads struct {
 	singleImage []string        // image_url of each single-image (non-carousel-item) container
 	failOnce    map[string]bool // carousel item image URLs whose first create fails
 
-	// inProgressPolls is how many status checks of a carousel item container
-	// answer IN_PROGRESS before it turns FINISHED.
+	// Status checks of a carousel item that answer IN_PROGRESS before FINISHED
 	inProgressPolls int
 	statusPolls     map[string]int  // status checks seen per container
 	errorOnce       map[string]bool // carousel item image URLs whose first container ends in ERROR
 	errored         map[string]bool // containers that report ERROR
 
-	// createDelay keeps each carousel item create open for a while, and
-	// maxCreating records how many were open at once.
+	// Keeps each carousel item create open; maxCreating records the peak
 	createDelay time.Duration
 	creating    atomic.Int32
 	maxCreating atomic.Int32
@@ -237,16 +234,14 @@ func TestContainerFailureRetriedAtPost(t *testing.T) {
 	}
 }
 
-// fastContainerPolls makes the pauses between container status checks short
-// for the duration of a test.
+// fastContainerPolls shortens the pauses between status checks for a test.
 func fastContainerPolls(t *testing.T) {
 	old := containerPollWaits
 	containerPollWaits = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}
 	t.Cleanup(func() { containerPollWaits = old })
 }
 
-// Staging only finishes once Threads has processed every carousel item, so
-// the carousel can be created without waiting on them.
+// Staging finishes only once Threads has processed every carousel item.
 func TestPrepareMediaWaitsForContainers(t *testing.T) {
 	fastContainerPolls(t)
 	const n = 6
@@ -270,8 +265,7 @@ func TestPrepareMediaWaitsForContainers(t *testing.T) {
 	}
 }
 
-// A container still processing after the last check is kept: the library
-// waits for it again when the carousel is posted.
+// A container still processing after the last check is kept.
 func TestPrepareMediaKeepsSlowContainers(t *testing.T) {
 	fastContainerPolls(t)
 	p, ft := newTestPoster(t)
@@ -294,8 +288,7 @@ func TestPrepareMediaKeepsSlowContainers(t *testing.T) {
 	}
 }
 
-// A container Threads rejects while staging is dropped and created again
-// when its chunk is posted, instead of failing the whole carousel.
+// A container rejected while staging is created again when its chunk is posted.
 func TestRejectedContainerRecreatedAtPost(t *testing.T) {
 	fastContainerPolls(t)
 	const n = 4
@@ -323,9 +316,7 @@ func TestRejectedContainerRecreatedAtPost(t *testing.T) {
 	}
 }
 
-// A whole carousel's worth of images is staged in one round: creating a
-// container takes Threads about 4 s however many are created together, so
-// rounds of 5 used to cost a 20-page document three extra rounds.
+// A whole carousel's worth of images is staged in one round.
 func TestPrepareMediaStagesAChunkAtOnce(t *testing.T) {
 	const n = maxImagesPerPost
 	p, ft := newTestPoster(t)
@@ -359,9 +350,8 @@ func TestContainerCreatesAreCapped(t *testing.T) {
 	}
 }
 
-// slowContainerPolls makes Threads keep every carousel item IN_PROGRESS and
-// the pauses between status checks long, so staging is still waiting when
-// the test interferes.
+// slowContainerPolls keeps every carousel item IN_PROGRESS with long pauses, so
+// staging is still waiting when the test interferes.
 func slowContainerPolls(t *testing.T, ft *fakeThreads) {
 	old := containerPollWaits
 	containerPollWaits = []time.Duration{3 * time.Second, 3 * time.Second}
@@ -369,13 +359,11 @@ func slowContainerPolls(t *testing.T, ft *fakeThreads) {
 	ft.inProgressPolls = 1000
 }
 
-// When rendering fails on its own, the document is dropped: PrepareMedia must
-// report the render error (not the errors of the work it then stops) and not
-// sit out the container checks of the pages that were already emitted.
+// When rendering fails on its own, PrepareMedia reports the render error and
+// does not sit out the container checks.
 func TestPrepareMediaRenderFailureStopsStaging(t *testing.T) {
 	errRender := errors.New("page 4 is broken")
-	// 0: the emitted pages are still uploading when rendering fails;
-	// 200 ms: they are waiting on Threads by then.
+	// 0: pages still uploading when rendering fails; 200 ms: waiting on Threads
 	for _, pause := range []time.Duration{0, 200 * time.Millisecond} {
 		p, ft := newTestPoster(t)
 		slowContainerPolls(t, ft)
@@ -397,8 +385,7 @@ func TestPrepareMediaRenderFailureStopsStaging(t *testing.T) {
 	}
 }
 
-// A caller that cancels while the pages wait on Threads must get an error,
-// not media that looks ready to post.
+// Cancelling while pages wait on Threads must return an error.
 func TestPrepareMediaCancelledWhileStaging(t *testing.T) {
 	p, ft := newTestPoster(t)
 	slowContainerPolls(t, ft)

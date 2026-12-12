@@ -1,11 +1,7 @@
 // Package summary writes the short AI summary that goes into each post.
 //
-// The summary sits on the critical path of every single-page document (the
-// post cannot be created without its text), so the package is built around
-// keeping the wait short and bounded: models run at a low thinking level by
-// default, every attempt has a deadline, and when the preferred model is slow
-// or fails the next one in the list is started as well and the first answer
-// wins.
+// The post waits for this text, so every attempt has a deadline and a slow or
+// failing model is backed up by the next one in the list.
 package summary
 
 import (
@@ -36,15 +32,11 @@ First, identify the document type:
 
 Keep the tone neutral and factual. Do not include the document type in the summary. Do not add commentary, speculation, or explanation beyond the summary. Do not use hashtags or emojis.`
 
-	// warmEvery is how often Warm bothers to touch the providers; connections
-	// stay open for longer than this once made.
+	// How often Warm touches the providers
 	warmEvery = 30 * time.Second
 )
 
-// thinkingLevel is how much reasoning a model is asked to do before it
-// answers. More thinking is slower: on real FIA documents
-// gemini-3.1-flash-lite takes about 1.0 s at minimal, 1.4 s at low and 2.9 s
-// at medium, with summaries of the same accuracy.
+// thinkingLevel is how much reasoning a model is asked to do; more is slower.
 type thinkingLevel string
 
 const (
@@ -70,10 +62,9 @@ type modelEntry struct {
 	level thinkingLevel
 
 	gen generator
-	// hedgeAfter is how long this model may run before the next one in the
-	// list is started alongside it.
+	// How long this model may run before the next one is started alongside it
 	hedgeAfter time.Duration
-	// timeout is the deadline of one attempt on this model.
+	// Deadline of one attempt
 	timeout time.Duration
 }
 
@@ -86,16 +77,12 @@ type Summarizer struct {
 type Config struct {
 	// APIKey is the Gemini (Vertex AI express mode) API key.
 	APIKey string
-	// Models is a comma-separated list of Gemini model names in order of
-	// preference, e.g. "gemini-3.1-flash-lite:minimal,gemini-2.5-flash-lite".
-	//
-	// An optional suffix sets the thinking level: ":minimal", ":low",
-	// ":medium" or ":high" (":thinking" is an older spelling of ":medium").
-	// Without a suffix the model's own default applies.
+	// Models is a comma-separated list of Gemini models in order of preference.
+	// An optional suffix sets the thinking level: ":minimal", ":low", ":medium"
+	// or ":high" (":thinking" means ":medium").
 	Models string
-	// HTTPClient is used for all provider requests when set, so connections
-	// can be shared and opened early (see Warm). Leave its Timeout at zero;
-	// each attempt has its own deadline.
+	// HTTPClient is used for all provider requests when set. Leave its Timeout at
+	// zero; each attempt has its own deadline.
 	HTTPClient *http.Client
 }
 
@@ -136,8 +123,7 @@ func parseModels(s string) ([]modelEntry, error) {
 }
 
 // attemptTiming returns when to start the next model alongside this one and
-// when to give up on it. The numbers sit well above what each level normally
-// takes, so the extra call is only made when a model is really slow.
+// when to give up on it.
 func attemptTiming(level thinkingLevel) (hedgeAfter, timeout time.Duration) {
 	switch level {
 	case levelLow:
@@ -188,11 +174,9 @@ func (s *Summarizer) Close() {
 	ctxLog.Info("Client cleanup (no action needed)")
 }
 
-// Warm opens the connection to the preferred model's provider so the first
-// summary of a burst does not pay for the TLS handshake. It is cheap, safe to
-// call for every new document, and does nothing if called again within
-// warmEvery. Only useful when Config.HTTPClient was set, because that is the
-// connection pool the summary requests use.
+// Warm opens the connection to the preferred model's provider ahead of the
+// first summary. It does nothing if called again within warmEvery, and only
+// helps when Config.HTTPClient is set.
 func (s *Summarizer) Warm(ctx context.Context) {
 	now := time.Now().UnixNano()
 	last := s.lastWarm.Load()
@@ -224,17 +208,13 @@ type attemptResult struct {
 	took  time.Duration
 }
 
-// GenerateSummary summarises the PDF. Models are tried in order of
-// preference: the next one starts as soon as the one before it fails, or
-// alongside it once it has been running for its hedge delay. Every attempt
-// has its own deadline, so the call returns within a bounded time even when
-// a provider hangs.
+// GenerateSummary summarises the PDF. Models are tried in order: the next one
+// starts when the one before it fails, or alongside it after its hedge delay.
+// Every attempt has a deadline.
 //
-// needed is closed by the caller once it is actually waiting for the text
-// (nil means it is waiting from the start). From then on the first answer
-// wins. Before that, an answer from a backup model is held back while a more
-// preferred model is still working: taking the weaker summary early would
-// gain nothing.
+// needed is closed once the caller is waiting for the text (nil: waiting from
+// the start). Until then a backup model's answer is held while a preferred
+// model is still working.
 func (s *Summarizer) GenerateSummary(ctx context.Context, pdf []byte, needed <-chan struct{}) (string, error) {
 	start := time.Now()
 	ctxLog := log.WithRequestContext(ctx).
@@ -274,8 +254,7 @@ func (s *Summarizer) GenerateSummary(ctx context.Context, pdf []byte, needed <-c
 		neededNow = needed == nil
 		lastErr   error
 	)
-	// betterPending reports whether a model preferred over index i is still
-	// working. Models start in order, so every earlier one has been started.
+	// betterPending reports whether a model preferred over i is still working
 	betterPending := func(i int) bool {
 		for j := range i {
 			if !finished[j] {
@@ -318,10 +297,8 @@ func (s *Summarizer) GenerateSummary(ctx context.Context, pdf []byte, needed <-c
 				ctxLog.Warn("Failed to generate summary with model",
 					"model", m.name, "error", r.err, "attempt_ms", r.took.Milliseconds())
 				if held == nil && next < len(s.models) && r.index == next-1 {
-					// The newest attempt failed: fail over at once, waiting
-					// would only delay the post. When an earlier one fails,
-					// a newer attempt is already running and keeps its own
-					// delay before the next model is added.
+					// The newest attempt failed: fail over at once. After an earlier
+					// failure the newer attempt keeps its own delay.
 					launchNext()
 				}
 			} else if held == nil || r.index < held.index {

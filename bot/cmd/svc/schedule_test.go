@@ -131,7 +131,7 @@ func TestPollScheduleBlocked(t *testing.T) {
 	if got := p.blocked(45*time.Minute, t0); got != 45*time.Minute {
 		t.Errorf("pause = %v, want the 45m Retry-After", got)
 	}
-	// ... but only up to a limit, so a bad header cannot stop the bot for days
+	// ... but only up to maxRetryAfter
 	if got := p.blocked(72*time.Hour, t0); got != maxRetryAfter {
 		t.Errorf("pause = %v, want it capped at %v", got, maxRetryAfter)
 	}
@@ -191,9 +191,8 @@ func TestRetryTracker(t *testing.T) {
 	}
 }
 
-// fakeLister stands in for the scraper. Like the real one, it only has an
-// event to ask about after a full-page read that found documents, and loses
-// it when the small endpoint stops giving a usable answer.
+// fakeLister stands in for the scraper: it has an event to ask about only
+// after a full-page read that found documents.
 type fakeLister struct {
 	pageErr       error // full-page reads fail with this
 	pageHasEvent  bool  // a full-page read that works finds an event with documents
@@ -236,8 +235,7 @@ func (f *fakeLister) FetchLatestDocuments(context.Context, int) ([]*scraper.Docu
 	return []*scraper.Document{{Title: "doc"}}, nil
 }
 
-// runChecks runs n fast checks 10 s apart, starting 10 s after t0, and
-// returns where each one got its list from.
+// runChecks runs n fast checks 10 s apart and returns each one's source.
 func runChecks(t *testing.T, f *fakeLister, p *pollSchedule, n int) []string {
 	t.Helper()
 	var sources []string
@@ -253,8 +251,7 @@ func runChecks(t *testing.T, f *fakeLister, p *pollSchedule, n int) []string {
 }
 
 func TestListDocuments(t *testing.T) {
-	// Every case is in the fast mode (a new document at t0), with a full
-	// page due every 60 s and fast checks every 10 s.
+	// Every case is in fast mode: full page every 60 s, fast checks every 10 s
 	cases := []struct {
 		name   string
 		lister fakeLister
@@ -266,40 +263,33 @@ func TestListDocuments(t *testing.T) {
 			want:   "[event event event event event page event event]",
 		},
 		{
-			// A full page that keeps failing must not be requested on every
-			// fast check; the small endpoint keeps the checks going.
+			// A failing full page is not requested on every fast check
 			name:   "full page failing",
 			lister: fakeLister{hasEvent: true, pageErr: errors.New("timeout")},
 			want:   "[event event event event event page event event]",
 		},
 		{
-			// No event to ask about (none active, or no documents yet): the
-			// fast checks are skipped, the full page keeps its own schedule.
+			// No event to ask about: fast checks are skipped
 			name:   "no event",
 			lister: fakeLister{},
 			want:   "[skip skip skip skip skip page skip skip]",
 		},
 		{
-			// The small endpoint gives one unusable answer: one full-page
-			// read finds the event again and the fast checks carry on.
+			// One unusable answer: one extra full-page read finds the event again
 			name: "small endpoint fails once",
 			lister: fakeLister{hasEvent: true, pageHasEvent: true, eventFailures: 1,
 				eventErr: fmt.Errorf("%w: no document rows", scraper.ErrNoActiveEvent)},
 			want: "[page event event event event event page event]",
 		},
 		{
-			// The small endpoint stays unusable although the full page keeps
-			// finding the event: after the one extra full-page read the bot
-			// must not read the full page on every fast check. It asks the
-			// small endpoint once after each scheduled full-page read.
+			// Still unusable after that extra read: no full page on every fast check
 			name: "small endpoint stays unusable",
 			lister: fakeLister{hasEvent: true, pageHasEvent: true,
 				eventErr: fmt.Errorf("%w: no document rows", scraper.ErrNoActiveEvent)},
 			want: "[page skip skip skip skip skip page skip]",
 		},
 		{
-			// The small endpoint loses the event and the full page has none
-			// either (the event changed and has no documents yet).
+			// The event is lost and the full page has none either
 			name: "small endpoint loses the event, full page has none",
 			lister: fakeLister{hasEvent: true,
 				eventErr: fmt.Errorf("%w: no document rows", scraper.ErrNoActiveEvent)},
@@ -325,8 +315,7 @@ func TestListDocuments(t *testing.T) {
 	}
 }
 
-// When the bot is not in the fast mode every check reads the full page, even
-// if it fails.
+// Outside fast mode every check reads the full page, even if it fails.
 func TestListDocumentsIdle(t *testing.T) {
 	p := newPollSchedule(60*time.Second, 10*time.Second)
 	f := &fakeLister{pageErr: errors.New("timeout")}

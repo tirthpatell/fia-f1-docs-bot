@@ -776,9 +776,8 @@ func TestConcurrentUse(t *testing.T) {
 	}
 }
 
-// A document's link is part of the key that marks it as posted, so it must
-// stay exactly what the bot has always produced: "https://www.fia.com" plus
-// the link from the page, however FIA_URL is written.
+// A document's link is part of the key that marks it as posted, so it must be
+// "https://www.fia.com" plus the page's link, however FIA_URL is written.
 func TestDocumentLinksKeepTheirForm(t *testing.T) {
 	const href = "/system/files/decision-document/2026_abu_dhabi_grand_prix_-_final_race_classification.pdf"
 	cases := []struct{ baseURL, want string }{

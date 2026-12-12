@@ -23,30 +23,22 @@ import (
 )
 
 const (
-	// Maximum number of documents to process concurrently. Matches the
-	// default DOCUMENTS_TO_FETCH so a burst of documents (after a race, say)
-	// is handled at once instead of queueing behind the first few. Page
-	// rendering and Threads container creation have their own global limits.
+	// Maximum number of documents to process concurrently
 	maxConcurrentProcessing = 16
 	shortRetryInterval      = 1 * time.Minute // Short retry interval for DB connection
 	longRetryInterval       = 5 * time.Minute // Long retry interval for DB connection
 	serviceName             = "f1-docs-bot"   // Service name for logging
 
-	// activeWindow is how long after the last new document the bot keeps
-	// checking at the faster SCRAPE_INTERVAL_ACTIVE rate. A day covers the
-	// overnight gaps of a race weekend.
+	// How long after the last new document the faster checks stay on
 	activeWindow = 24 * time.Hour
-	// How long to stop checking after fia.com answers 403 or 429. Doubles on
-	// every further refusal, up to the maximum.
+	// Pause after fia.com answers 403 or 429; doubles on each further refusal
 	minBlockedPause = 2 * time.Minute
 	maxBlockedPause = 30 * time.Minute
-	// The longest Retry-After the bot will honour; a bad header must not
-	// stop the checks for days.
+	// Longest Retry-After the bot will honour
 	maxRetryAfter = time.Hour
-	// How long a document that is already being posted may keep going after
-	// a shutdown starts, so it is recorded and not posted again after the
-	// restart. Must stay below the shutdown wait at the end of main, and the
-	// container needs a stop grace period at least that long.
+	// How long a post in progress may keep going after a shutdown starts. Must
+	// stay below the shutdown wait at the end of main and the container's stop
+	// grace period.
 	shutdownGrace = 20 * time.Second
 	// How often the "nothing new" status line is logged
 	statusLogInterval = 5 * time.Minute
@@ -68,10 +60,9 @@ func waitForDBConnection(ctx context.Context, store storage.StorageInterface) bo
 	})
 }
 
-// recordDBWait is how long to wait before checking the database again while
-// a posted document waits to be recorded: 1 s, 2 s, 4 s ... up to a minute.
-// The first waits are short so that a brief outage is over within
-// shutdownGrace, where waitForDBConnection would sleep through all of it.
+// recordDBWait is the pause before checking the database again when recording
+// a post: 1 s, 2 s, 4 s ... up to a minute. Short at first so a brief outage
+// ends within shutdownGrace.
 func recordDBWait(failures int) time.Duration {
 	if failures > 6 { // 1 s << 6 is already past the cap
 		return time.Minute
@@ -79,9 +70,8 @@ func recordDBWait(failures int) time.Duration {
 	return time.Second << (failures - 1)
 }
 
-// waitForDB waits until the database is reachable. wait gives the pause
-// before each further check, counting failed checks from 1. Returns false if
-// the context was cancelled first.
+// waitForDB waits until the database is reachable; wait gives the pause after
+// each failed check. Returns false if the context ends first.
 func waitForDB(ctx context.Context, store storage.StorageInterface, wait func(failures int) time.Duration) bool {
 	// Get context-aware logger
 	dbLog := log.WithRequestContext(ctx).WithContext("component", "database")
@@ -326,19 +316,15 @@ func main() {
 		}
 	}()
 
-	// Workers outlive the cycle that started them so a slow document doesn't
-	// delay the next check. inFlight (DocKeys) stops double-starts.
+	// Workers outlive the cycle that started them; inFlight stops double-starts
 	var (
 		workers    sync.WaitGroup
 		semaphore  = make(chan struct{}, maxConcurrentProcessing)
 		inFlightMu sync.Mutex
 		inFlight   = make(map[string]bool)
-		// retries holds documents whose processing failed, with when to try
-		// again. Checks can be seconds apart, so a document that keeps
-		// failing must not be restarted on every one of them.
+		// Failed documents and when to try them again
 		retries = newRetryTracker()
-		// postedNotRecorded holds documents that were posted but could not be
-		// written to the database, so this process never posts them again.
+		// Posted but not written to the database; never posted again by this process
 		postedNotRecorded = make(map[string]bool)
 	)
 
@@ -358,17 +344,14 @@ func main() {
 		failedChecks  int
 	)
 
-	// runCycle checks for new documents once and starts a worker for each
-	// new one. now is when the check started.
+	// runCycle checks for new documents once and starts a worker for each new one
 	runCycle := func(now time.Time) {
-		// sessionID ties together all logs for one check (cycle-level ops +
-		// all worker goroutines).
+		// sessionID ties together all logs for one check
 		cycleCtx, _ := logger.NewSessionContextFrom(bgCtx)
 		cycleLog := log.WithRequestContext(cycleCtx).WithContext("component", "main_cycle")
 
 		listed := 0
-		// Checks can run every few seconds, so the routine lines are Debug
-		// and one status line is logged every statusLogInterval instead.
+		// Routine lines are Debug; one status line every statusLogInterval instead
 		defer func() {
 			if time.Since(statusSince) < statusLogInterval {
 				return
@@ -388,7 +371,7 @@ func main() {
 
 		docs, source, err := listDocuments(cycleCtx, sc, sched, cfg.DocumentsToFetch, now)
 		if source == sourceNone {
-			return // nothing to ask this time; see listDocuments
+			return // nothing to ask this time
 		}
 		checks++
 		cycleLog.Debug("Checked for new documents", "source", source)
@@ -419,21 +402,18 @@ func main() {
 		}
 		cycleLog.Debug("Documents fetched", "count", len(docs), "source", source)
 
-		// After a restart the bot does not know when it last saw a new
-		// document; the newest one's publish time stands in.
+		// After a restart the newest document's publish time stands in
 		sched.seed(docs[0].Published, now)
 
 		// Snapshot before querying the DB: workers leave inFlight only after
-		// recording their document, so anything missing from the snapshot
-		// is either unstarted or already visible to FilterProcessed.
+		// recording, so anything not in the snapshot is unstarted or already
+		// visible to FilterProcessed.
 		inFlightMu.Lock()
 		busy := maps.Clone(inFlight)
 		posted := maps.Clone(postedNotRecorded)
 		inFlightMu.Unlock()
 
-		// Check which documents are already processed in a single query.
-		// On error, skip the cycle rather than assume "not processed" —
-		// proceeding on a failed check could re-post documents.
+		// On error skip the cycle: assuming "not processed" could re-post documents
 		alreadyProcessed, err := store.FilterProcessed(cycleCtx, docs)
 		if err != nil {
 			failedChecks++
@@ -441,9 +421,7 @@ func main() {
 			return
 		}
 
-		// Track documents per outcome for one log line each. Slices (not
-		// title-keyed maps) so same-title documents with different URLs are
-		// each counted.
+		// Per-outcome lists for one log line each
 		var skippedDocs, inProgressDocs, waitingDocs, newDocs, retryDocs []string
 
 		// The listing can repeat a document; handle each one once
@@ -456,7 +434,6 @@ func main() {
 			}
 			seenThisCycle[key] = true
 
-			// Skip already processed documents
 			if alreadyProcessed[key] || posted[key] {
 				skippedDocs = append(skippedDocs, doc.Title)
 				continue
@@ -472,8 +449,7 @@ func main() {
 				continue
 			}
 
-			// A document that failed before is a retry, not a new arrival:
-			// it must not keep the faster checks switched on.
+			// A retry is not a new arrival: it must not keep the faster checks on
 			if retries.failures(key) > 0 {
 				retryDocs = append(retryDocs, doc.Title)
 			} else {
@@ -490,9 +466,8 @@ func main() {
 				outcome := docFailed
 				// Must run after processDocument (see snapshot comment)
 				defer func() {
-					// The retry time is set before the document leaves
-					// inFlight, so a check that runs in between cannot
-					// restart a failed document straight away.
+					// Set the retry time before leaving inFlight, so a check in
+					// between cannot restart the document at once
 					if outcome == docFailed {
 						retries.failed(key, time.Now())
 					} else {
@@ -514,9 +489,7 @@ func main() {
 				}
 				defer func() { <-semaphore }()
 
-				// Each goroutine gets its own requestID so its logs can be
-				// isolated from other concurrent workers. sessionID from
-				// cycleCtx is inherited, linking this back to the cycle.
+				// Own requestID per worker; sessionID links it back to the cycle
 				docCtx, _ := logger.NewRequestContextFrom(cycleCtx)
 				docLog := log.WithRequestContext(docCtx).
 					WithContext("component", "document_processor")
@@ -530,9 +503,7 @@ func main() {
 			sched.sawNewDocument(now)
 			fields := []any{"count", len(newDocs), "documents", newDocs, "source", source}
 			if !lastGoodCheck.IsZero() {
-				// The documents appeared somewhere between the start of the
-				// last completed check and this listing, so this is the
-				// longest they can have waited to be noticed.
+				// The longest the documents can have waited to be noticed
 				fields = append(fields, "detect_window_ms", fetched.Sub(lastGoodCheck).Milliseconds())
 			}
 			cycleLog.Info("New document(s) found", fields...)
@@ -561,23 +532,19 @@ func main() {
 
 		next := time.Now()
 		for {
-			// bgCtx is cancelled by main() on shutdown. Watching it here
-			// (rather than shutdownChan, whose single signal is consumed by
-			// main's blocking receive) is what lets this loop actually exit.
+			// bgCtx, not shutdownChan (main consumes its one signal), lets this loop exit
 			if !sleepOrShutdown(bgCtx, time.Until(next)) {
 				return
 			}
 
-			// Check database connection before processing
-			// This will wait until connection is established or shutdown
+			// Waits until the database is reachable or shutdown
 			if !waitForDBConnection(bgCtx, store) {
 				return
 			}
 
 			started := time.Now()
 			runCycle(started)
-			// Checks run at a fixed rate: the next one is timed from the
-			// start of this one, so a slow fetch does not stretch the gap.
+			// Fixed rate: the next check is timed from the start of this one
 			next = sched.nextCheck(started, time.Now())
 		}
 	}()
@@ -617,10 +584,8 @@ func main() {
 	)
 }
 
-// finishContext returns a context for work that must not be dropped half
-// done. It keeps parent's values but is not cancelled together with parent:
-// it is cancelled grace after parent is, or when the returned function is
-// called.
+// finishContext returns a context that outlives parent by grace, for work that
+// must not be dropped half done. It keeps parent's values.
 func finishContext(parent context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	stop := context.AfterFunc(parent, func() {
@@ -647,8 +612,8 @@ const (
 	docPostedNotRecorded                   // posted, but the database write failed
 )
 
-// processDocument handles all steps for a single document. seen is when the
-// document was first noticed in a listing.
+// processDocument handles all steps for a single document. seen is when it was
+// first listed.
 func processDocument(ctx context.Context, doc *scraper.Document, seen time.Time, sc *scraper.Scraper, summarizer *summary.Summarizer, pstr *poster.Poster, store storage.StorageInterface) docOutcome {
 	// Get logger from context for this document
 	docLog := log.WithRequestContext(ctx).
@@ -661,8 +626,7 @@ func processDocument(ctx context.Context, doc *scraper.Document, seen time.Time,
 		return handleRecalledDocument(ctx, doc, pstr, store)
 	}
 
-	// The short link and the connections to Threads and the summary provider
-	// do not need the PDF, so they start while it downloads.
+	// These do not need the PDF, so they start while it downloads
 	sideCtx, cancelSide := context.WithCancel(ctx)
 	defer cancelSide()
 
@@ -697,8 +661,8 @@ func processDocument(ctx context.Context, doc *scraper.Document, seen time.Time,
 	downloadTook := time.Since(start)
 	docLog.Info("Downloaded Document", "bytes", len(pdf), "duration_ms", downloadTook.Milliseconds())
 
-	// Summary and media pipeline are independent; run them concurrently.
-	// mediaReady tells the summarizer when the post is waiting on the text.
+	// Summary and media run side by side. mediaReady tells the summarizer when
+	// the post is waiting on the text.
 	mediaReady := make(chan struct{})
 	sideWG.Go(func() {
 		docLog.Debug("Generating AI summary")
@@ -728,13 +692,12 @@ func processDocument(ctx context.Context, doc *scraper.Document, seen time.Time,
 
 	sideWG.Wait()
 
-	// Nothing has been published yet, so a shutdown can still drop the
-	// document; it is picked up again after the restart.
+	// Nothing is published yet, so a shutdown can still drop the document
 	if ctx.Err() != nil {
 		return docFailed
 	}
-	// From here on a shutdown must not interrupt the work: a post that went
-	// out but was not recorded would be posted again after the restart.
+	// From here a shutdown must not interrupt: a post that is not recorded
+	// would be posted again after the restart.
 	ctx, cancelFinish := finishContext(ctx, shutdownGrace)
 	defer cancelFinish()
 
@@ -777,12 +740,10 @@ func handleRecalledDocument(ctx context.Context, doc *scraper.Document, pstr *po
 	if ctx.Err() != nil {
 		return docFailed
 	}
-	// As in processDocument: a shutdown must not land between the notice
-	// going out and the document being recorded.
+	// As in processDocument: no shutdown between posting and recording
 	ctx, cancelFinish := finishContext(ctx, shutdownGrace)
 	defer cancelFinish()
 
-	// Post a text-only message about the recalled document
 	docLog.Info("Posting recalled document notice")
 	if err := postRecalledDocumentNotice(ctx, pstr, doc); err != nil {
 		// Not marked as processed, so it is retried later
@@ -790,7 +751,6 @@ func handleRecalledDocument(ctx context.Context, doc *scraper.Document, pstr *po
 		return docFailed
 	}
 
-	// Mark as processed to avoid repeated attempts
 	docLog.Info("Marking recalled document as processed")
 	if !recordProcessed(ctx, store, doc) {
 		docLog.Warn("Recall notice was posted but not recorded; may be re-posted after a restart",
@@ -800,9 +760,8 @@ func handleRecalledDocument(ctx context.Context, doc *scraper.Document, pstr *po
 	return docDone
 }
 
-// recordProcessed writes the document to the database, retrying a few times:
-// the post is already public, and a document that is posted but not recorded
-// would be posted again. Returns false if it could not be recorded.
+// recordProcessed writes the document to the database, retrying: a post that
+// is not recorded would be posted again. Returns false if it could not.
 func recordProcessed(ctx context.Context, store storage.StorageInterface, doc *scraper.Document) bool {
 	docLog := log.WithRequestContext(ctx).
 		WithContext("component", "document_processor")

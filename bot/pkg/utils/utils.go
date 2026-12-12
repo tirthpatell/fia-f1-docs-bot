@@ -29,17 +29,10 @@ type Client struct {
 	UploadURL string
 }
 
-// NewHTTPClient returns an HTTP client with its own connection pool, tuned for
-// a bot that is idle for minutes and then sends a burst of requests:
-//   - enough idle connections per host for concurrent requests (the default
-//     transport keeps only 2);
-//   - connections stay open for 5 minutes instead of 90 seconds, so the
-//     second document of a session does not pay for a new TLS handshake;
-//   - idle HTTP/2 connections are pinged, so one that died silently is
-//     dropped instead of hanging the next request.
-//
-// A zero timeout means no client-side limit; use that when every request
-// carries its own context deadline.
+// NewHTTPClient returns an HTTP client with its own connection pool, for a bot
+// that idles and then sends a burst: more idle connections per host, kept open
+// for 5 minutes, with HTTP/2 pings to drop dead ones. A zero timeout means no
+// client-side limit.
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 32
@@ -166,9 +159,8 @@ func EncodeURL(input string) string {
 // renderDPI matches go-fitz's Image() default so output quality is unchanged.
 const renderDPI = 300
 
-// renderSlots caps concurrent page renders across all documents at the CPU
-// count; more would only add memory (about 110 MB per 300 DPI page while it
-// renders, measured on real FIA documents).
+// renderSlots caps concurrent page renders at the CPU count; a 300 DPI page
+// needs about 110 MB while it renders.
 var renderSlots = make(chan struct{}, runtime.NumCPU())
 
 // PDFPageCount returns the number of pages in a PDF held in memory.
@@ -181,13 +173,10 @@ func PDFPageCount(pdf []byte) (int, error) {
 	return doc.NumPage(), nil
 }
 
-// RenderPages renders every page of a PDF (held in memory; it must not be
-// modified while rendering) to PNG in parallel, calling fn with each page
-// (0-based index) as soon as it is ready. fn is called concurrently and in no
-// particular order.
-//
-// go-fitz serializes rendering per document behind a mutex, so each page is
-// rendered on its own handle.
+// RenderPages renders every page of an in-memory PDF to PNG in parallel and
+// calls fn with each page (0-based) as it is ready, concurrently and in no
+// particular order. Each page gets its own go-fitz handle, because go-fitz
+// serializes rendering per document.
 func RenderPages(ctx context.Context, pdf []byte, numPages int, fn func(page int, png []byte) error) error {
 	ctxLog := log.WithRequestContext(ctx).
 		WithContext("method", "RenderPages").

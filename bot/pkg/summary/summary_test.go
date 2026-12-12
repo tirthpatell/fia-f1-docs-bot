@@ -55,8 +55,7 @@ func TestNewSetsTimingsPerLevel(t *testing.T) {
 		if m.hedgeAfter <= 0 || m.timeout <= m.hedgeAfter {
 			t.Errorf("model %s: hedge %v, timeout %v; want 0 < hedge < timeout", m.name, m.hedgeAfter, m.timeout)
 		}
-		// More thinking is slower, so it gets more time before the next
-		// model is started and before it is abandoned.
+		// More thinking gets more time
 		if m.hedgeAfter < prevHedge || m.timeout < prevTimeout {
 			t.Errorf("model %s: timings %v/%v are shorter than a lower level's", m.name, m.hedgeAfter, m.timeout)
 		}
@@ -170,8 +169,7 @@ func TestGenerateSummarySlowPrimaryStillWins(t *testing.T) {
 }
 
 func TestGenerateSummaryAttemptDeadline(t *testing.T) {
-	// A model that hangs is abandoned at its deadline, and with a single
-	// model that is the whole call.
+	// A model that hangs is abandoned at its deadline
 	hung := &fakeModel{delay: 30 * time.Second}
 	s := newTestSummarizer(time.Hour, 80*time.Millisecond, hung)
 
@@ -230,9 +228,8 @@ func TestGenerateSummaryEmptyPDF(t *testing.T) {
 	}
 }
 
-// Until the caller is waiting for the text, a backup model's answer is held
-// back while the preferred model is still working, and the preferred answer
-// is used if it arrives in time.
+// Until the caller is waiting, a backup answer is held while the preferred
+// model is still working.
 func TestGenerateSummaryPrefersPrimaryWhileNotNeeded(t *testing.T) {
 	primary := &fakeModel{delay: 200 * time.Millisecond, text: "from primary"}
 	fallback := &fakeModel{delay: 5 * time.Millisecond, text: "from fallback"}
@@ -290,8 +287,7 @@ func TestGenerateSummaryUsesFallbackWhenPrimaryFails(t *testing.T) {
 	}
 }
 
-// If the caller is already waiting, the first answer wins even while the
-// preferred model is still working.
+// If the caller is already waiting, the first answer wins.
 func TestGenerateSummaryFirstAnswerWinsWhenNeeded(t *testing.T) {
 	primary := &fakeModel{delay: 30 * time.Second, text: "from primary"}
 	fallback := &fakeModel{delay: 5 * time.Millisecond, text: "from fallback"}
@@ -309,9 +305,8 @@ func TestGenerateSummaryFirstAnswerWinsWhenNeeded(t *testing.T) {
 	}
 }
 
-// With three models: the first is slow, so the second is started alongside
-// it. When the first then fails, the second has only just started and must
-// get its own time before a third call is made.
+// The first model is slow, so the second starts alongside it. When the first
+// then fails, the second gets its own time before a third call is made.
 func TestGenerateSummaryEarlierFailureDoesNotSkipAhead(t *testing.T) {
 	first := &fakeModel{delay: 80 * time.Millisecond, err: errors.New("boom")}
 	second := &fakeModel{delay: 250 * time.Millisecond, text: "from second"}
@@ -331,8 +326,7 @@ func TestGenerateSummaryEarlierFailureDoesNotSkipAhead(t *testing.T) {
 	}
 }
 
-// ... but when the newest attempt is the one that fails, the next model
-// starts at once even though an earlier one is still working.
+// ... but when the newest attempt fails, the next model starts at once.
 func TestGenerateSummaryNewestFailureStartsNext(t *testing.T) {
 	first := &fakeModel{delay: 30 * time.Second, text: "from first"}
 	second := &fakeModel{delay: 20 * time.Millisecond, err: errors.New("boom")}

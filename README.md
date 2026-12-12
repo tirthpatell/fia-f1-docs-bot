@@ -16,29 +16,29 @@ This bot aims to make FIA F1 decision documents more accessible by automatically
 
 - **Automated Scraping**: Periodically scrapes the FIA website for the latest decision documents under the active Grand Prix, and checks more often while an event is producing documents.
 - **Automated Posting**: Posts documents to Threads as image posts or carousels (up to 20 pages).
-- **AI Summarization**: Uses Google Gemini (via Vertex AI) to generate concise summaries; a slow or failing model is backed up by the next one in the list, and every attempt has a time limit.
+- **AI Summarization**: Uses Google Gemini (via Vertex AI) with model fallback to generate concise summaries.
 - **URL Shortening**: Shortens document URLs to fit within Threads character limits.
 - **Recalled Document Detection**: Detects recalled documents and posts text-only notices.
 - **Concurrent Processing**: Worker pool processes up to 16 documents concurrently.
 - **Health Check**: HTTP endpoint on port 6060 for monitoring.
 - **Automatic Token Refresh**: Background goroutine refreshes Threads access token every 24 hours.
-- **Graceful Shutdown**: Handles SIGINT/SIGTERM with proper cleanup. A document that is already being posted gets up to 20 seconds to finish and be recorded, so it is not posted again after the restart (give the container a stop grace period of 40 seconds, as in the examples below; Docker's default is 10).
+- **Graceful Shutdown**: Handles SIGINT/SIGTERM with proper cleanup. A post in progress gets up to 20 seconds to finish, so give the container a stop grace period of 40 seconds.
 - **Docker Support**: Multi-stage Docker build for easy deployment.
 
 ## How It Works
 
-1. **Scraping**: The bot reads the FIA documents page at a configurable interval (`SCRAPE_INTERVAL`, default 30s) for new decision documents under the currently active Grand Prix. For a day after it last saw a new document it also checks every `SCRAPE_INTERVAL_ACTIVE` seconds (default 10s) using the small per-event endpoint the FIA page itself uses, so a document is usually noticed within a few seconds. If fia.com answers 403 or 429 the bot pauses its checks and backs off.
+1. **Scraping**: The bot reads the FIA documents page at a configurable interval (`SCRAPE_INTERVAL`, default 30s) for new decision documents under the currently active Grand Prix. For a day after a new document it also checks every `SCRAPE_INTERVAL_ACTIVE` seconds (default 10s). On a 403 or 429 it backs off.
 2. **Duplicate Check**: New documents are checked against PostgreSQL to skip already-processed ones.
 3. **Recall Check**: Documents with "Recalled" in the title get a text-only notice posted instead.
-4. **PDF Download & Verification**: PDFs are downloaded into memory and verified (valid PDF signature, >1KB file size). The short link is requested and the connections to Threads and Gemini are opened while the PDF downloads.
-5. **AI Summary**: The PDF is sent to Google Gemini via Vertex AI for a 40-60 word summary. If the preferred model is slow or fails, the next model in `GEMINI_MODELS` is started as well and the post takes whichever answer it has when it needs the text. If summarization fails, posting continues without a summary.
+4. **PDF Download & Verification**: PDFs are downloaded into memory and verified (valid PDF signature, >1KB file size).
+5. **AI Summary**: The PDF is sent to Google Gemini via Vertex AI for a 40-60 word summary. A slow or failing model is backed up by the next one in `GEMINI_MODELS`. If summarization fails, posting continues without a summary.
 6. **Image Conversion**: PDF pages are converted to images using MuPDF (via go-fitz).
-7. **Image Upload**: Images are uploaded to a Picsur instance to get public URLs. For multi-page documents the Threads carousel items are created at the same time (up to 20 at once) and checked until Threads has processed them.
+7. **Image Upload**: Images are uploaded to a Picsur instance to get public URLs. Carousel items for multi-page documents are created on Threads at the same time.
 8. **URL Shortening**: Document URLs are shortened to fit within character limits.
 9. **Posting**: The bot posts to Threads — single image post for 1-page documents, carousel for multi-page (up to 20).
 10. **Retries**: A document that fails is tried again after 30 seconds, then at growing intervals up to 5 minutes.
 
-Each posted document logs one line with where the time went (`queue_ms`, `download_ms`, `summary_ms`, `media_ms`, `post_ms`, `total_ms`), and each newly found document logs `detect_window_ms`, the longest it can have waited to be noticed.
+Each posted document logs one line with timings (`queue_ms`, `download_ms`, `summary_ms`, `media_ms`, `post_ms`, `total_ms`).
 
 ## Requirements
 
@@ -189,7 +189,7 @@ The bot is configured using environment variables, loaded from a `.env` file via
 |---|---|---|---|
 | `FIA_URL` | No | 2025 season URL | FIA documents page URL |
 | `SCRAPE_INTERVAL` | No | `30` | How often, in seconds, the full FIA documents page is read |
-| `SCRAPE_INTERVAL_ACTIVE` | No | `10` | How often, in seconds, the bot checks for new documents during the day after it last saw one (uses the small per-event endpoint between full-page reads). `0` turns the faster checks off. fia.com's robots.txt asks for 10 seconds between requests |
+| `SCRAPE_INTERVAL_ACTIVE` | No | `10` | How often, in seconds, the bot checks for a day after a new document. `0` turns the faster checks off |
 | `DOCUMENTS_TO_FETCH` | No | `15` | Number of recent documents to check each cycle |
 | `THREADS_ACCESS_TOKEN` | Yes | | Threads API access token |
 | `THREADS_USER_ID` | Yes | | Threads user ID |
@@ -197,7 +197,7 @@ The bot is configured using environment variables, loaded from a `.env` file via
 | `THREADS_CLIENT_SECRET` | Yes | | Threads OAuth client secret |
 | `THREADS_REDIRECT_URI` | Yes | | Threads OAuth redirect URI |
 | `GEMINI_API_KEY` | Yes | | Google Gemini API key |
-| `GEMINI_MODELS` | No | `gemini-3.1-flash-lite:minimal,gemini-2.5-flash-lite` | Comma-separated Gemini models in order of preference. An optional suffix sets how much the model thinks before answering: `:minimal`, `:low`, `:medium` or `:high` (`:thinking` still works and means `:medium`). Less thinking is faster: about 1–2 s per summary at `:minimal` against about 3 s at `:medium`, with summaries of the same accuracy on FIA documents |
+| `GEMINI_MODELS` | No | `gemini-3.1-flash-lite:minimal,gemini-2.5-flash-lite` | Comma-separated Gemini models in order of preference. Optional suffix for the thinking level: `:minimal`, `:low`, `:medium`, `:high` (`:thinking` means `:medium`); less thinking is faster |
 | `PICSUR_API` | Yes | | Picsur API key |
 | `PICSUR_URL` | Yes | | Picsur instance URL |
 | `PICSUR_UPLOAD_URL` | No | `PICSUR_URL` | Address the bot uploads to (e.g. a LAN address when Picsur runs on the same host); image links still use `PICSUR_URL` |
