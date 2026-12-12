@@ -22,11 +22,8 @@ var log = logger.Package("poster")
 const (
 	maxCharacterLimit = 500
 	maxImagesPerPost  = 20
-	// maxStagingPerDocument is how many images of one document are uploaded
-	// and turned into containers at once. One carousel's worth, so a whole
-	// chunk is staged in a single round: Threads takes about 4 s to create an
-	// image container however many are created together, so every extra round
-	// used to add about 4 s to the post.
+	// Images of one document uploaded and staged at once: one carousel's worth,
+	// so a chunk is staged in a single round
 	maxStagingPerDocument = maxImagesPerPost
 	// maxContainerCreates caps container creation across all documents, so a
 	// burst of long documents cannot flood the Threads API.
@@ -38,8 +35,7 @@ const (
 	threadsTimeout = 30 * time.Second // per Threads API request
 	// warmEvery is how often Warm bothers to touch the Threads API.
 	warmEvery = 30 * time.Second
-	// containerPollInterval is how long the Threads library waits between
-	// status checks of a container it is about to publish.
+	// Wait between the Threads library's status checks before publishing
 	containerPollInterval = 250 * time.Millisecond
 )
 
@@ -47,8 +43,7 @@ const (
 var containerSlots = make(chan struct{}, maxContainerCreates)
 
 // containerPollWaits are the pauses between status checks of a new carousel
-// item container. Threads reports most containers IN_PROGRESS for 0.3–1.0 s
-// after the create call returns, so the checks start close together.
+// item container; most are ready within a second.
 var containerPollWaits = []time.Duration{
 	200 * time.Millisecond, 200 * time.Millisecond, 300 * time.Millisecond,
 	500 * time.Millisecond, 500 * time.Millisecond, 1 * time.Second,
@@ -70,8 +65,7 @@ func New(accessToken, userID, clientID, clientSecret, redirectURI, picsurAPI, pi
 	ctxLog := log.WithContext("method", "New")
 	ctxLog.Info("Creating new poster client")
 
-	// One connection pool for every Threads call, kept by the bot so Warm can
-	// open the connection before the first request of a burst needs it.
+	// One connection pool for every Threads call, so Warm can open it early
 	httpClient := utils.NewHTTPClient(threadsTimeout)
 
 	// Create threads client with existing token
@@ -80,8 +74,7 @@ func New(accessToken, userID, clientID, clientSecret, redirectURI, picsurAPI, pi
 		ClientSecret: clientSecret,
 		RedirectURI:  redirectURI,
 		HTTPClient:   httpClient,
-		// A new container is usually ready within a second of being created,
-		// so check its status more often than the library's once a second
+		// Containers are usually ready within a second
 		ContainerPollInterval: containerPollInterval,
 		// Only the new post's ID is used, so skip fetching the post again
 		SkipPostFetch: true,
@@ -102,10 +95,8 @@ func New(accessToken, userID, clientID, clientSecret, redirectURI, picsurAPI, pi
 	}, nil
 }
 
-// Warm opens the connection to the Threads API so the first request of a
-// burst does not pay for the TLS handshake (0.1–0.25 s measured). It is
-// cheap, safe to call for every new document, and does nothing if called
-// again within warmEvery.
+// Warm opens the connection to the Threads API ahead of the first request. It
+// does nothing if called again within warmEvery.
 func (p *Poster) Warm(ctx context.Context) {
 	if p.httpClient == nil {
 		return
@@ -136,14 +127,10 @@ type Media struct {
 	containers []string // carousel item container per image; "" if none yet
 }
 
-// PrepareMedia uploads numImages images, creates their carousel item
-// containers and waits for Threads to finish processing them (best effort;
-// missing ones are created when posting). render must call emit once per
-// index (0..numImages-1), from any goroutine in any order; each image is
-// staged as soon as it is emitted. Doing this early lets Threads process the
-// images while the summary is still generating, so the carousel can be
-// created the moment both are ready. The first failure cancels the context
-// passed to render.
+// PrepareMedia uploads numImages images and creates their carousel item
+// containers while the summary is still being written (best effort; missing
+// ones are created when posting). render must call emit once per index, from
+// any goroutine in any order. The first failure cancels render's context.
 func (p *Poster) PrepareMedia(ctx context.Context, numImages int, render func(ctx context.Context, emit func(i int, png []byte) error) error) (*Media, error) {
 	start := time.Now()
 	ctxLog := log.WithRequestContext(ctx).
@@ -172,9 +159,8 @@ func (p *Poster) PrepareMedia(ctx context.Context, numImages int, render func(ct
 		g.Go(func() error { return p.stageImage(gctx, m, i, png) })
 		return nil
 	})
-	// A staging failure cancels rendering, so then it is the root cause. If
-	// rendering failed on its own, the document is dropped: stop the uploads
-	// and containers still in progress for it rather than waiting them out.
+	// A staging failure cancels rendering and is then the root cause. If
+	// rendering failed on its own, stop the uploads still in progress.
 	renderFailedFirst := renderErr != nil && gctx.Err() == nil
 	if renderFailedFirst {
 		cancelStage()
@@ -249,14 +235,8 @@ func (p *Poster) stageImage(ctx context.Context, m *Media, i int, png []byte) er
 	return nil
 }
 
-// containerFailed waits for a new carousel item container to finish
-// processing and reports whether Threads rejected it. The carousel can only
-// be created once every item is FINISHED, and the library checks that just
-// once a second, so finding out here, in parallel with the other pages and
-// the summary, keeps that wait off the posting path.
-//
-// Anything short of a definite failure (still processing after the last
-// check, a status call that errors, a cancelled context) reports false: the
+// containerFailed waits for a new carousel item container and reports whether
+// Threads rejected it. Anything short of a definite failure reports false: the
 // library checks again when the carousel is posted.
 func (p *Poster) containerFailed(ctx context.Context, id threads.ContainerID) bool {
 	for attempt := 0; ; attempt++ {

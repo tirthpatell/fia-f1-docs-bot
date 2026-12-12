@@ -78,8 +78,7 @@ func TestRecordDBWait(t *testing.T) {
 	if got := recordDBWait(500); got != time.Minute {
 		t.Errorf("wait after many failed checks = %v, want the cap of a minute", got)
 	}
-	// A shutdown leaves shutdownGrace to record a posted document. The
-	// database must be checked again several times within it.
+	// The database must be checked several times within shutdownGrace
 	if beforeGraceEnds >= shutdownGrace {
 		t.Errorf("the first four waits add up to %v, want less than shutdownGrace (%v)", beforeGraceEnds, shutdownGrace)
 	}
@@ -122,8 +121,7 @@ func TestRecordProcessed(t *testing.T) {
 	quietLog(t)
 	doc := &scraper.Document{Title: "Doc 1", URL: "https://www.fia.com/doc1.pdf"}
 
-	// The database is down for one check, which costs recordDBWait(1): one
-	// second, where the main loop's wait would take a minute.
+	// Down for one check: costs recordDBWait(1), not the main loop's minute
 	store := &fakeStore{downChecks: 1}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()

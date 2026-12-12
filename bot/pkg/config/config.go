@@ -25,9 +25,8 @@ type Config struct {
 	ThreadsRedirectURI  string `mapstructure:"THREADS_REDIRECT_URI"`
 	// ScrapeInterval is how often (seconds) the full documents page is read.
 	ScrapeInterval int `mapstructure:"SCRAPE_INTERVAL"`
-	// ScrapeIntervalActive is how often (seconds) the bot checks for new
-	// documents while an event is producing them; the extra checks use the
-	// small per-event endpoint. 0 turns the faster checks off.
+	// ScrapeIntervalActive is how often (seconds) the bot checks while an event is
+	// producing documents. 0 turns the faster checks off.
 	ScrapeIntervalActive int    `mapstructure:"SCRAPE_INTERVAL_ACTIVE"`
 	DocumentsToFetch     int    `mapstructure:"DOCUMENTS_TO_FETCH"`
 	GeminiAPIKey         string `mapstructure:"GEMINI_API_KEY"`
@@ -60,9 +59,7 @@ func Load() (*Config, error) {
 	// fia.com's robots.txt asks for 10 seconds between requests
 	viper.SetDefault("SCRAPE_INTERVAL_ACTIVE", 10)
 	viper.SetDefault("DOCUMENTS_TO_FETCH", 15)
-	// Comma-separated Gemini models in order of preference. An optional
-	// suffix sets the thinking level (:minimal, :low, :medium, :high); less
-	// thinking is faster.
+	// Models in order of preference; an optional suffix sets the thinking level
 	viper.SetDefault("GEMINI_MODELS", "gemini-3.1-flash-lite:minimal,gemini-2.5-flash-lite")
 	// Optional; needs a default so viper reads it from the environment
 	viper.SetDefault("PICSUR_UPLOAD_URL", "")

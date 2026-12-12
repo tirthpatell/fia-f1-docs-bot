@@ -1,11 +1,6 @@
 // Package scraper reads the FIA Formula 1 decision documents page and
-// downloads the PDFs it links to.
-//
-// It talks to fia.com with one long-lived HTTP client (keep-alive
-// connections, HTTP/2 pings, a cookie jar for Cloudflare's __cf_bm cookie)
-// and has two ways to list documents: the full season page, which says which
-// event is active, and the much smaller per-event ajax endpoint, which only
-// works once the active event's id is known.
+// downloads the PDFs it links to. Documents are listed from the full season
+// page, or from the smaller per-event endpoint once the active event is known.
 package scraper
 
 import (
@@ -38,13 +33,12 @@ var log = logger.Package("scraper")
 // document as recalled or the downloaded body is not a valid PDF.
 var ErrRecalled = errors.New("document has been recalled")
 
-// ErrNoActiveEvent is returned by FetchActiveEventDocuments when it cannot
-// use the light endpoint; the caller should fall back to FetchLatestDocuments.
+// ErrNoActiveEvent is returned by FetchActiveEventDocuments when the caller
+// should fall back to FetchLatestDocuments.
 var ErrNoActiveEvent = errors.New("active event not known")
 
-// BlockedError is returned (use errors.As) by the list fetches when fia.com
-// answers 403 or 429. RetryAfter is 0 when the response has no usable
-// Retry-After header.
+// BlockedError is returned by the list fetches when fia.com answers 403 or
+// 429. RetryAfter is 0 without a usable Retry-After header.
 type BlockedError struct {
 	StatusCode int
 	RetryAfter time.Duration
@@ -74,15 +68,13 @@ const (
 	maxPDFBytes  = 64 << 20 // largest document we accept
 	minPDFBytes  = 1000     // smaller than this is not a real F1 document
 
-	// fia.com usually answers in under a second; the limits leave room for
-	// a slow site on a busy race weekend.
+	// Room for a slow site on a busy race weekend
 	defaultListTimeout = 10 * time.Second
 	defaultPDFTimeout  = 30 * time.Second
 	defaultRetryDelay  = 1 * time.Second
 
-	// fiaOrigin is what every document link on fia.com starts with. A
-	// document's link is part of the key that marks it as posted, so links
-	// are always built from this, whatever form FIA_URL is written in.
+	// fiaOrigin starts every document link on fia.com. The link is part of the
+	// key that marks a document as posted, so it must not depend on FIA_URL.
 	fiaOrigin = "https://www.fia.com"
 )
 
@@ -91,8 +83,7 @@ var dataIDPattern = regexp.MustCompile(`(?:^|\s)data-id-(\d+)(?:\s|$)`)
 type Scraper struct {
 	baseURL string
 	origin  *url.URL // scheme + host of baseURL; nil when baseURL is unusable
-	// linkOrigin is put in front of root-relative document links: fiaOrigin
-	// for fia.com, otherwise the same as origin (tests, mirrors).
+	// Prefix for root-relative document links: fiaOrigin on fia.com, else origin
 	linkOrigin string
 	client     *http.Client
 
@@ -102,18 +93,15 @@ type Scraper struct {
 	retryDelay  time.Duration
 
 	mu sync.Mutex
-	// activeEventID is the event the light endpoint is asked about. Set by
-	// FetchLatestDocuments when the active event has documents, cleared when
-	// the light endpoint stops giving a usable answer.
+	// The event the per-event endpoint is asked about; cleared when that
+	// endpoint stops giving a usable answer
 	activeEventID string
 	// lastSeenEvent is only used to log event changes once.
 	lastSeenEvent string
 }
 
-// New returns a scraper for the season page at baseURL. The light endpoint is
-// resolved against baseURL's scheme and host; so are document links, except
-// that links on fia.com always start with fiaOrigin. The scraper owns one
-// HTTP client for its lifetime, so create it once.
+// New returns a scraper for the season page at baseURL. It owns one HTTP
+// client for its lifetime, so create it once.
 func New(baseURL string) *Scraper {
 	s := &Scraper{
 		baseURL:     baseURL,
@@ -134,8 +122,7 @@ func New(baseURL string) *Scraper {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 8
 	transport.IdleConnTimeout = 5 * time.Minute
-	// Ping idle HTTP/2 connections so a silently dead one is dropped instead
-	// of hanging the next poll.
+	// Ping idle HTTP/2 connections so a dead one does not hang the next poll
 	transport.HTTP2 = &http.HTTP2Config{
 		SendPingTimeout: 15 * time.Second,
 		PingTimeout:     5 * time.Second,
@@ -157,9 +144,8 @@ var parisTZ = func() *time.Location {
 }()
 
 // FetchLatestDocuments loads the full season page and returns the active
-// event's documents, newest first, at most limit (limit <= 0 means all). It
-// remembers the active event's id for FetchActiveEventDocuments. Returns
-// nil, nil when the active event has no documents.
+// event's documents, newest first, at most limit (<= 0 means all), or nil when
+// there are none. It remembers the event for FetchActiveEventDocuments.
 func (s *Scraper) FetchLatestDocuments(ctx context.Context, limit int) ([]*Document, error) {
 	ctxLog := log.WithRequestContext(ctx).WithContext("method", "FetchLatestDocuments")
 
@@ -209,12 +195,10 @@ func (s *Scraper) FetchLatestDocuments(ctx context.Context, limit int) ([]*Docum
 	return documents, nil
 }
 
-// FetchActiveEventDocuments asks the light per-event endpoint for the
-// remembered active event. Same result shape as FetchLatestDocuments. Returns
-// an error wrapping ErrNoActiveEvent (and forgets the id) when no id is known
-// or the response has no usable document list; the caller should then call
-// FetchLatestDocuments. Note the light endpoint cannot notice that a new
-// event became active; only FetchLatestDocuments can.
+// FetchActiveEventDocuments asks the per-event endpoint for the remembered
+// event. It returns an error wrapping ErrNoActiveEvent when no event is known
+// or the answer is unusable. It cannot notice a change of event; only
+// FetchLatestDocuments can.
 func (s *Scraper) FetchActiveEventDocuments(ctx context.Context, limit int) ([]*Document, error) {
 	ctxLog := log.WithRequestContext(ctx).WithContext("method", "FetchActiveEventDocuments")
 
@@ -275,17 +259,15 @@ func (s *Scraper) FetchActiveEventDocuments(ctx context.Context, limit int) ([]*
 	return documents, nil
 }
 
-// HasActiveEvent reports whether FetchActiveEventDocuments has an event to ask
-// about. When it does not, only FetchLatestDocuments can find one.
+// HasActiveEvent reports whether FetchActiveEventDocuments has an event to ask about.
 func (s *Scraper) HasActiveEvent() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.activeEventID != "" && s.origin != nil
 }
 
-// noteActiveEvent records what the full page said. The id is only remembered
-// for the light endpoint when the event has documents: while it is empty the
-// light endpoint would just send the caller back to the full page.
+// noteActiveEvent records what the full page said. An event without documents
+// is not remembered: the per-event endpoint would have nothing to list.
 func (s *Scraper) noteActiveEvent(ctxLog *logger.Logger, id, name string, hasDocuments bool) {
 	key := id + "\x00" + name
 	s.mu.Lock()
@@ -349,9 +331,8 @@ func (s *Scraper) parseRows(ctxLog *logger.Logger, rows *goquery.Selection) []*D
 	return documents
 }
 
-// resolve makes href absolute. Root-relative links (all fia.com uses) are
-// joined as text so the URL stays byte-identical to what the bot produced
-// before (it is used as the dedupe key).
+// resolve makes href absolute. Root-relative links are joined as text so the
+// URL stays byte-identical: it is part of the dedupe key.
 func (s *Scraper) resolve(href string) (string, error) {
 	if strings.HasPrefix(href, "/") && !strings.HasPrefix(href, "//") {
 		return s.linkOrigin + href, nil
@@ -386,9 +367,8 @@ func withCacheBuster(raw string) string {
 	return raw + sep + "_cb=" + strconv.FormatInt(time.Now().UnixNano(), 10)
 }
 
-// fetchList GETs a list URL (a fresh one per attempt from makeURL). Each
-// attempt has its own deadline; a timeout, network error or 5xx is retried
-// once after retryDelay. 403/429 return *BlockedError at once.
+// fetchList GETs a list URL. A timeout, network error or 5xx is retried once
+// after retryDelay; 403/429 return *BlockedError at once.
 func (s *Scraper) fetchList(ctx context.Context, ctxLog *logger.Logger, makeURL func() string, ajax bool) ([]byte, error) {
 	var lastErr error
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -474,9 +454,8 @@ func (s *Scraper) listAttempt(ctx context.Context, target string, ajax bool) (bo
 	return body, false, nil
 }
 
-// isRetryableNetErr: a timeout (including the per-attempt deadline), a
-// network error, or a connection dropped mid-response. fetchList checks the
-// caller's own context separately, so its cancellation is never retried.
+// isRetryableNetErr reports a timeout, network error or dropped connection.
+// The caller's own cancellation is checked separately and never retried.
 func isRetryableNetErr(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
@@ -507,9 +486,8 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 	return 0
 }
 
-// DownloadDocument downloads the PDF into memory and checks it. Returns an
-// error wrapping ErrRecalled when the title marks the document as recalled
-// or the body is not a valid PDF.
+// DownloadDocument downloads the PDF into memory and checks it. The error
+// wraps ErrRecalled when the title or a non-PDF body marks a recall.
 func (s *Scraper) DownloadDocument(ctx context.Context, doc Document) ([]byte, error) {
 	ctxLog := log.WithRequestContext(ctx).WithContext("method", "DownloadDocument")
 
@@ -579,8 +557,7 @@ func (s *Scraper) IsRecalledDocument(doc Document) bool {
 		strings.Contains(strings.ToLower(doc.Title), "recalled -")
 }
 
-// verifyPDF checks the PDF signature and that the body is not suspiciously
-// small for an F1 document.
+// verifyPDF checks the PDF signature and a minimum size.
 func verifyPDF(data []byte) error {
 	if !bytes.HasPrefix(data, []byte("%PDF-")) {
 		return errors.New("file does not have a valid PDF signature")

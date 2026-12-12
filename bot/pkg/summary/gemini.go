@@ -8,8 +8,7 @@ import (
 	"google.golang.org/genai"
 )
 
-// geminiProvider is one Vertex AI (express mode) client shared by all Gemini
-// models in the list.
+// geminiProvider is one Vertex AI (express mode) client shared by all models.
 type geminiProvider struct {
 	client *genai.Client
 }
