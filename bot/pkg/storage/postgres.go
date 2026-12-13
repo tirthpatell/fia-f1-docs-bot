@@ -30,7 +30,7 @@ func NewPostgres(host, port, user, password, dbname, sslmode string) (StorageInt
 	connStr := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
 		host, port, user, password, dbname, sslmode)
 
-	ctxLog.Info("Connecting to PostgreSQL database", "host", host, "port", port, "dbname", dbname)
+	ctxLog.Info("Connecting to PostgreSQL database", "db_host", host, "port", port, "dbname", dbname)
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
 		ctxLog.Error("Error connecting to database", "error", err)

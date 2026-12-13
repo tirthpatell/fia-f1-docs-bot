@@ -393,7 +393,7 @@ func (s *Scraper) fetchList(ctx context.Context, ctxLog *logger.Logger, makeURL 
 		var blocked *BlockedError
 		switch {
 		case errors.As(err, &blocked):
-			ctxLog.Warn("Request blocked", "url", target, "status", blocked.StatusCode, "retryAfter", blocked.RetryAfter)
+			ctxLog.Warn("Request blocked", "url", target, "http_status", blocked.StatusCode, "retryAfter", blocked.RetryAfter)
 			return nil, err
 		case ctx.Err() != nil:
 			ctxLog.Debug("Request cancelled", "url", target, "error", err)
@@ -518,7 +518,7 @@ func (s *Scraper) DownloadDocument(ctx context.Context, doc Document) ([]byte, e
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		ctxLog.Error("Unexpected status code", "url", doc.URL, "status", resp.StatusCode)
+		ctxLog.Error("Unexpected status code", "url", doc.URL, "http_status", resp.StatusCode)
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 	if resp.ContentLength > maxPDFBytes {

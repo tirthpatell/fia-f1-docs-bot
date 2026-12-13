@@ -20,6 +20,10 @@ RUN CGO_ENABLED=1 GOOS=linux go build -o /app ./cmd/svc
 
 FROM --platform=linux/amd64 debian:stable-slim
 
+# Reported in logs as the version (git commit in CI builds)
+ARG VERSION=unknown
+ENV VERSION=$VERSION
+
 WORKDIR /root/
 
 # Install runtime dependencies

@@ -262,7 +262,7 @@ func New(cfg Config) *Logger {
 
 	serviceName := cfg.ServiceName
 	if serviceName == "" {
-		serviceName = "f1-docs-bot"
+		serviceName = "fia-docs-bot"
 	}
 
 	environment := cfg.Environment
