@@ -27,7 +27,7 @@ const (
 	maxConcurrentProcessing = 16
 	shortRetryInterval      = 1 * time.Minute // Short retry interval for DB connection
 	longRetryInterval       = 5 * time.Minute // Long retry interval for DB connection
-	serviceName             = "f1-docs-bot"   // Service name for logging
+	serviceName             = "fia-docs-bot"  // Service name for logging
 
 	// How long after the last new document the faster checks stay on
 	activeWindow = 24 * time.Hour
@@ -165,7 +165,7 @@ func main() {
 		"environment", cfg.Environment,
 		"go_version", runtime.Version(),
 		"pid", os.Getpid(),
-		"hostname", hostname,
+		"container_id", hostname,
 		"log_level", logLevel,
 		"num_cpu", runtime.NumCPU(),
 	)
@@ -382,7 +382,7 @@ func main() {
 			case errors.As(err, &blocked):
 				pause := sched.blocked(blocked.RetryAfter, time.Now())
 				cycleLog.Warn("fia.com refused the request; pausing checks",
-					"status", blocked.StatusCode,
+					"http_status", blocked.StatusCode,
 					"pause_seconds", pause.Seconds())
 			case bgCtx.Err() != nil:
 				// Shutting down

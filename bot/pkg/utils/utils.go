@@ -141,7 +141,7 @@ func (c *Client) UploadImage(ctx context.Context, pngData []byte) (string, error
 	}
 
 	if !picsurResp.Success {
-		ctxLog.Error("Picsur API error", "status", picsurResp.StatusCode)
+		ctxLog.Error("Picsur API error", "http_status", picsurResp.StatusCode)
 		return "", fmt.Errorf("picsur API error: status %d", picsurResp.StatusCode)
 	}
 
