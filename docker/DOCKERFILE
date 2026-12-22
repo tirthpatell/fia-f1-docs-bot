@@ -1,13 +1,5 @@
 FROM --platform=linux/amd64 golang:1.27.3 AS builder
 
-# Install required dependencies for go-fitz
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    pkg-config \
-    libmupdf-dev \
-    mupdf \
-    mupdf-tools
-
 COPY go.mod go.mod
 COPY go.sum go.sum
 RUN go mod download -x
@@ -15,23 +7,17 @@ RUN go mod download -x
 COPY cmd cmd
 COPY pkg pkg
 
-# Enable CGO and build
-RUN CGO_ENABLED=1 GOOS=linux go build -o /app ./cmd/svc
+# go-fitz ships MuPDF as a static library, so nothing has to be installed.
+RUN CGO_ENABLED=1 GOOS=linux go build -tags netgo,osusergo \
+    -ldflags '-s -w -linkmode external -extldflags "-static"' -o /app ./cmd/svc
 
-FROM --platform=linux/amd64 debian:stable-slim
+FROM --platform=linux/amd64 gcr.io/distroless/static-debian13
 
 # Reported in logs as the version (git commit in CI builds)
 ARG VERSION=unknown
 ENV VERSION=$VERSION
 
 WORKDIR /root/
-
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    mupdf \
-    mupdf-tools \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app .
 

@@ -44,7 +44,7 @@ Each posted document logs one line with timings (`queue_ms`, `download_ms`, `sum
 
 - Docker and Docker Compose (for containerized deployment)
 - Go 1.25+ (for local development)
-- MuPDF system libraries (for PDF-to-image conversion)
+- A C compiler, for local builds (MuPDF itself comes with go-fitz)
 - Threads API access (see Limitations section)
 - Google Gemini API key (via Vertex AI)
 - Picsur instance for image hosting (self-hosted or third-party)
@@ -243,7 +243,6 @@ If you discover any security-related issues, please email [fiaf1docs-gh@threadsu
 
 - This bot relies on the Threads API, which may have rate limits or require special access. Ensure you have the necessary permissions before deploying.
 - The bot's functionality is dependent on the structure of the FIA website. Changes to their website may require updates to the scraping logic.
-- PDF-to-image conversion requires MuPDF system libraries (`libmupdf-dev` for building, `mupdf` and `mupdf-tools` at runtime).
 
 ## License
 
