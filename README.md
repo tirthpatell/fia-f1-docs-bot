@@ -131,7 +131,7 @@ The bot uses PostgreSQL to store information about processed documents, ensuring
 ### GitHub Actions (CI/CD)
 
 Docker images are automatically built and published to both Docker Hub and GitHub Container Registry on:
-- Pushes to `main`
+- Pushes to `main` (unless only Markdown or the licence changed)
 - Tag pushes (e.g., `v1.0.0`)
 
 **Required GitHub Secrets:**
